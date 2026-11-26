@@ -1,0 +1,340 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kernprobe.local/schemas/bench_report.v1.json",
+  "title": "kernprobe Benchmark & Differential Verification Report v1",
+  "description": "Canonical JSON schema shared across kernprobe, inferpeak, and fusionrt for GPU/CPU hardware telemetry, anti-noise timing statistics, roofline diagnostics, and numerical differential verification.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "tool",
+    "hardware",
+    "methodology",
+    "benchmarks"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "bench_report.v1"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp when the report was generated."
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "command": {
+          "type": "string"
+        },
+        "git_commit": {
+          "type": "string"
+        }
+      }
+    },
+    "hardware": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "devices"],
+      "properties": {
+        "host": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["os", "arch"],
+          "properties": {
+            "os": { "type": "string" },
+            "arch": { "type": "string" },
+            "cpu_model": { "type": "string" },
+            "cpu_cores": { "type": "integer", "minimum": 1 },
+            "ram_mb": { "type": "number", "minimum": 0 }
+          }
+        },
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["index", "name", "backend"],
+            "properties": {
+              "index": { "type": "integer", "minimum": 0 },
+              "name": { "type": "string" },
+              "backend": {
+                "type": "string",
+                "enum": ["cuda", "vulkan", "cpu", "pytorch", "triton"]
+              },
+              "vendor": { "type": "string" },
+              "driver_version": { "type": "string" },
+              "runtime_version": { "type": "string" },
+              "compute_capability": { "type": "string" },
+              "l2_cache_bytes": { "type": "integer", "minimum": 0 },
+              "vram_total_mb": { "type": "number", "minimum": 0 },
+              "sm_count": { "type": "integer", "minimum": 0 },
+              "subgroup_size": { "type": "integer", "minimum": 0 },
+              "cooperative_matrix": { "type": "boolean" },
+              "peak_tflops_fp16": { "type": "number", "minimum": 0 },
+              "peak_bandwidth_gbps": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "nvml_telemetry": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "available": { "type": "boolean" },
+            "gpu_name": { "type": "string" },
+            "driver_version": { "type": "string" },
+            "temp_c_start": { "type": "number" },
+            "temp_c_end": { "type": "number" },
+            "sm_clock_mhz_start": { "type": "number" },
+            "sm_clock_mhz_end": { "type": "number" },
+            "mem_clock_mhz_start": { "type": "number" },
+            "mem_clock_mhz_end": { "type": "number" },
+            "power_w_avg": { "type": "number" },
+            "throttle_reasons": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "methodology": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["l2_flush", "interleaved_ab", "timer_backend"],
+      "properties": {
+        "l2_flush": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "buffer_bytes"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "buffer_bytes": { "type": "integer", "minimum": 0 },
+            "device_l2_bytes": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "interleaved_ab": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "pattern": { "type": "string" },
+            "warmup_iters": { "type": "integer", "minimum": 0 },
+            "measured_iters": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "timer_backend": {
+          "type": "string",
+          "enum": [
+            "cuda_event",
+            "cuda_graph_split",
+            "vulkan_timestamp",
+            "cpu_chrono",
+            "hybrid"
+          ]
+        }
+      }
+    },
+    "benchmarks": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/benchmark_entry" }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "total_cases": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "skipped": { "type": "integer", "minimum": 0 },
+        "overall_status": {
+          "type": "string",
+          "enum": ["pass", "fail", "partial"]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "clock_temp_sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timestamp_ms"],
+      "properties": {
+        "timestamp_ms": { "type": "number", "minimum": 0 },
+        "sm_clock_mhz": { "type": ["number", "null"], "minimum": 0 },
+        "mem_clock_mhz": { "type": ["number", "null"], "minimum": 0 },
+        "temp_c": { "type": ["number", "null"] },
+        "power_w": { "type": ["number", "null"], "minimum": 0 },
+        "pstate": { "type": ["string", "null"] }
+      }
+    },
+    "timing_stats": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "unit",
+        "samples_count",
+        "median",
+        "iqr",
+        "p95",
+        "bootstrap_ci",
+        "clock_temp_samples"
+      ],
+      "properties": {
+        "unit": {
+          "type": "string",
+          "enum": ["ns", "us", "ms"]
+        },
+        "samples_count": { "type": "integer", "minimum": 1 },
+        "median": { "type": "number", "minimum": 0 },
+        "iqr": { "type": "number", "minimum": 0 },
+        "p95": { "type": "number", "minimum": 0 },
+        "p99": { "type": "number", "minimum": 0 },
+        "mean": { "type": "number", "minimum": 0 },
+        "min": { "type": "number", "minimum": 0 },
+        "max": { "type": "number", "minimum": 0 },
+        "std": { "type": "number", "minimum": 0 },
+        "bootstrap_ci": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["level", "low", "high"],
+          "properties": {
+            "level": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+            "low": { "type": "number", "minimum": 0 },
+            "high": { "type": "number", "minimum": 0 },
+            "resamples": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "graph_split": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "host_launch_overhead_us",
+            "pure_kernel_us",
+            "end_to_end_us"
+          ],
+          "properties": {
+            "host_launch_overhead_us": { "type": "number" },
+            "pure_kernel_us": { "type": "number", "minimum": 0 },
+            "end_to_end_us": { "type": "number", "minimum": 0 },
+            "speedup_factor": { "type": "number", "minimum": 0 }
+          }
+        },
+        "clock_temp_samples": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/clock_temp_sample" }
+        }
+      }
+    },
+    "numerical_audit": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "reference_dtype",
+        "target_dtype",
+        "num_elements",
+        "passed",
+        "max_abs",
+        "rel_l2",
+        "cosine_similarity",
+        "sqnr_db",
+        "ulp",
+        "max_error_coords"
+      ],
+      "properties": {
+        "reference_dtype": { "type": "string" },
+        "target_dtype": { "type": "string" },
+        "num_elements": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "boolean" },
+        "max_abs": { "type": ["number", "null"] },
+        "rel_l2": { "type": ["number", "null"] },
+        "cosine_similarity": { "type": ["number", "null"] },
+        "sqnr_db": { "type": ["number", "null"] },
+        "ulp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["p50", "p99", "max"],
+          "properties": {
+            "p50": { "type": ["number", "null"] },
+            "p99": { "type": ["number", "null"] },
+            "max": { "type": ["number", "null"] }
+          }
+        },
+        "max_error_coords": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "max_error_values": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reference": { "type": ["number", "null"] },
+            "target": { "type": ["number", "null"] },
+            "abs_diff": { "type": ["number", "null"] }
+          }
+        },
+        "nan_mismatch_count": { "type": "integer", "minimum": 0 },
+        "inf_mismatch_count": { "type": "integer", "minimum": 0 },
+        "oob_detected": { "type": "boolean" },
+        "repro_script": { "type": ["string", "null"] }
+      }
+    },
+    "benchmark_entry": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id", "suite", "name", "backend", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "suite": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "backend": {
+          "type": "string",
+          "enum": ["cuda", "vulkan", "cpu", "pytorch", "triton"]
+        },
+        "device_index": { "type": "integer", "minimum": 0 },
+        "dtype": { "type": "string" },
+        "shape": {
+          "type": ["object", "array", "null"]
+        },
+        "timing": { "$ref": "#/$defs/timing_stats" },
+        "numerical_audit": { "$ref": "#/$defs/numerical_audit" },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "achieved_tflops": { "type": "number", "minimum": 0 },
+            "achieved_bandwidth_gbps": { "type": "number", "minimum": 0 },
+            "theoretical_ceiling_pct": { "type": "number", "minimum": 0 },
+            "arithmetic_intensity_flops_per_byte": { "type": "number", "minimum": 0 },
+            "bottleneck": {
+              "type": "string",
+              "enum": ["compute_bound", "bandwidth_bound", "launch_bound", "balanced"]
+            },
+            "decode_tok_per_s": { "type": "number", "minimum": 0 },
+            "speedup_vs_baseline": { "type": "number", "minimum": 0 },
+            "baseline_id": { "type": "string" }
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pass", "fail", "skip"]
+        },
+        "notes": { "type": "string" }
+      }
+    }
+  }
+}

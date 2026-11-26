@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Run unit, schema, compare, and MCP tests
+        env:
+          PYTHONPATH: .
+        run: |
+          python -m unittest discover -s tests -v
+      - name: Smoke check CLI validate and compare
+        env:
+          PYTHONPATH: .
+        run: |
+          python -m kernprobe info
+          python -m kernprobe bench --target kernprobe.selftest.torch_faults:torch_clean_identity --shape 13x71 --dtype fp32 --iters 5 --warmup 1 --no-l2-flush --no-graph-split --out /tmp/base.json
+          python -m kernprobe bench --target kernprobe.selftest.torch_faults:torch_clean_graph_safe --shape 13x71 --dtype fp32 --iters 5 --warmup 1 --no-l2-flush --no-graph-split --out /tmp/target.json
+          python -m kernprobe validate /tmp/base.json
+          python -m kernprobe validate /tmp/target.json
+          python -m kernprobe compare /tmp/base.json /tmp/target.json --out /tmp/diff.md
+          cat /tmp/diff.md

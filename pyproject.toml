@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kernprobe"
+version = "0.2.0"
+description = "Experimental differential testing and roofline utilities for GPU kernels"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.1",
+]
+
+[project.scripts]
+kernprobe = "kernprobe.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kernprobe*"]
+
+[tool.setuptools.package-data]
+kernprobe = ["selftest/*.cu", "selftest/*.cpp", "selftest/*.comp", "ui_static/*.html"]

@@ -1,0 +1,596 @@
+"""Command-line interface for kernprobe."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from kernprobe import __version__
+from kernprobe.adversarial import (
+    CanaryGuard,
+    check_cuda_graph_safety,
+    generate_adversarial_suite,
+)
+from kernprobe.auditor import (
+    AuditThresholds,
+    audit_tensors,
+    emit_repro_script,
+    shrink_failing_inputs,
+)
+from kernprobe.compare import compare_reports, format_compare_markdown
+from kernprobe.engine_audit import ENGINE_DIFF_MODES, format_engine_diff_markdown, run_engine_diff
+from kernprobe.mcp import run_mcp_stdio
+from kernprobe.roofline import attribute_ops_roofline, format_roofline_markdown
+from kernprobe.runners import load_callable
+from kernprobe.schema import SCHEMA_PATH, read_json_object, utc_now_iso, validate_report
+from kernprobe.selftest.suite import run_fault_injection_suite
+from kernprobe.suite import inferpeak_suite_command, prepare_suite_outputs, run_suite_ops_trace
+from kernprobe.telemetry import collect_hardware_info
+from kernprobe.timing import BenchConfig, benchmark_interleaved_ab, benchmark_single
+from kernprobe.webui import build_ui_config, run_webui
+
+
+def _parse_dtype(name: str) -> torch.dtype:
+    table = {
+        "fp64": torch.float64,
+        "fp32": torch.float32,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+        "int8": torch.int8,
+    }
+    if hasattr(torch, "float8_e4m3fn"):
+        table["fp8"] = torch.float8_e4m3fn
+        table["fp8_e4m3fn"] = torch.float8_e4m3fn
+    if hasattr(torch, "float8_e5m2"):
+        table["fp8_e5m2"] = torch.float8_e5m2
+    key = name.lower()
+    if key not in table:
+        raise ValueError(f"Unsupported dtype {name!r}; expected one of {sorted(table)}")
+    return table[key]
+
+
+def _make_sample_inputs(shape: list[int], dtype: torch.dtype, device: str) -> tuple[torch.Tensor, ...]:
+    t = torch.randn(*shape, dtype=torch.float32, device=device)
+    if dtype == torch.int8:
+        t = (t * 16.0).round().clamp(-127, 127).to(torch.int8)
+    elif dtype != torch.float32:
+        t = t.to(dtype)
+    return (t,)
+
+
+def _cmd_info(args: argparse.Namespace) -> int:
+    hw = collect_hardware_info(device_index=args.device)
+    payload = {
+        "tool": {"name": "kernprobe", "version": __version__},
+        "schema_path": str(SCHEMA_PATH),
+        "hardware": hw,
+    }
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    report_path = Path(args.report)
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    errors = validate_report(data, schema_path=args.schema)
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    print(f"VALID: {report_path} matches {args.schema or SCHEMA_PATH.name}")
+    return 0
+
+
+def _cmd_selftest(args: argparse.Namespace) -> int:
+    res = run_fault_injection_suite(
+        include_triton=not args.no_triton,
+        include_vulkan=not args.no_vulkan,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        for r in res["results"]:
+            tag = "PASS" if r["passed"] else "FAIL"
+            print(f"[{tag}] {r['id']} ({r['fault_class']}, {r['backend']}) -> {r['details']}")
+        print(f"Summary: {res['passed']}/{res['total']} passed")
+    return 0 if res["all_passed"] else 1
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    device = f"cuda:{args.device}" if torch.cuda.is_available() else "cpu"
+    dtype = _parse_dtype(args.dtype)
+    shape = [int(x) for x in args.shape.split("x")]
+    inputs = _make_sample_inputs(shape, dtype, device)
+
+    fn_a = load_callable(args.target)
+    cfg = BenchConfig(
+        warmup_iters=args.warmup,
+        measured_iters=args.iters,
+        l2_flush=not args.no_l2_flush,
+        device_index=args.device,
+        measure_graph_split=not args.no_graph_split,
+    )
+    hw = collect_hardware_info(args.device)
+    entries: list[dict[str, Any]] = []
+
+    if args.baseline:
+        fn_b = load_callable(args.baseline)
+        ab = benchmark_interleaved_ab(lambda: fn_a(*inputs), lambda: fn_b(*inputs), config=cfg)
+        methodology = ab["methodology"]
+        entries.append(
+            {
+                "id": "target",
+                "suite": "microbenchmark",
+                "name": args.target,
+                "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                "device_index": args.device,
+                "dtype": args.dtype,
+                "shape": shape,
+                "timing": ab["timing_a"],
+                "metrics": {"speedup_vs_baseline": round(1.0 / max(ab["speedup_b_over_a"], 1e-9), 6), "baseline_id": "baseline"},
+                "status": "pass",
+            }
+        )
+        entries.append(
+            {
+                "id": "baseline",
+                "suite": "microbenchmark",
+                "name": args.baseline,
+                "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                "device_index": args.device,
+                "dtype": args.dtype,
+                "shape": shape,
+                "timing": ab["timing_b"],
+                "status": "pass",
+            }
+        )
+    else:
+        stats, methodology = benchmark_single(lambda: fn_a(*inputs), config=cfg)
+        entries.append(
+            {
+                "id": "target",
+                "suite": "microbenchmark",
+                "name": args.target,
+                "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                "device_index": args.device,
+                "dtype": args.dtype,
+                "shape": shape,
+                "timing": stats,
+                "status": "pass",
+            }
+        )
+
+    report = {
+        "schema_version": "bench_report.v1",
+        "generated_at": utc_now_iso(),
+        "tool": {"name": "kernprobe", "version": __version__, "command": "kernprobe bench"},
+        "hardware": hw,
+        "methodology": methodology,
+        "benchmarks": entries,
+        "summary": {
+            "total_cases": len(entries),
+            "passed": len(entries),
+            "failed": 0,
+            "skipped": 0,
+            "overall_status": "pass",
+        },
+    }
+    errs = validate_report(report)
+    if errs:
+        raise RuntimeError(f"Generated invalid report: {errs}")
+    text = json.dumps(report, indent=2)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    device = f"cuda:{args.device}" if torch.cuda.is_available() else "cpu"
+    dtype = _parse_dtype(args.dtype)
+    target_fn = load_callable(args.target)
+    ref_fn = load_callable(args.reference)
+    thresholds = AuditThresholds(rel_l2=args.rel_l2, min_sqnr_db=args.min_sqnr)
+
+    cases = generate_adversarial_suite(target_dtype=dtype, device=device, include_extremes=not args.no_extremes)
+    hw = collect_hardware_info(args.device)
+    entries: list[dict[str, Any]] = []
+
+    for c in cases:
+        try:
+            ref_out = ref_fn(*c.inputs_fp64)
+            tgt_out = target_fn(*c.inputs_target)
+            if isinstance(ref_out, tuple):
+                ref_out = ref_out[0]
+            if isinstance(tgt_out, tuple):
+                tgt_out = tgt_out[0]
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            aud = audit_tensors(tgt_out, ref_out.to(torch.float64), thresholds=thresholds)
+            if not aud["passed"] and args.shrink_dir:
+                def _fails(cands: tuple[torch.Tensor, ...]) -> bool:
+                    ref_sliced = [
+                        inp64[tuple(slice(0, s) for s in cand.shape)]
+                        for inp64, cand in zip(c.inputs_fp64, cands)
+                    ]
+                    ro = ref_fn(*ref_sliced)
+                    to = target_fn(*cands)
+                    if isinstance(ro, tuple):
+                        ro = ro[0]
+                    if isinstance(to, tuple):
+                        to = to[0]
+                    return not audit_tensors(to, ro.to(torch.float64), thresholds=thresholds)["passed"]
+
+                shrunk = shrink_failing_inputs(_fails, c.inputs_target)
+                repro_txt = emit_repro_script(c.name, shrunk, args.target, args.reference, aud)
+                repro_dir = Path(args.shrink_dir)
+                repro_dir.mkdir(parents=True, exist_ok=True)
+                repro_file = repro_dir / f"repro_{c.name}.py"
+                repro_file.write_text(repro_txt, encoding="utf-8")
+                aud["repro_script"] = repro_file.name
+            status = "pass" if aud["passed"] else "fail"
+            notes = c.notes
+        except Exception as exc:
+            aud = {
+                "reference_dtype": "fp64",
+                "target_dtype": args.dtype,
+                "num_elements": int(c.inputs_target[0].numel()),
+                "passed": False,
+                "max_abs": None,
+                "rel_l2": None,
+                "cosine_similarity": None,
+                "sqnr_db": None,
+                "ulp": {"p50": None, "p99": None, "max": None},
+                "max_error_coords": [],
+                "oob_detected": False,
+            }
+            status = "fail"
+            notes = f"{c.notes} | exception: {type(exc).__name__}: {exc}"
+
+        entries.append(
+            {
+                "id": c.name,
+                "suite": "adversarial_audit",
+                "name": f"{args.target}:{c.name}",
+                "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                "device_index": args.device,
+                "dtype": args.dtype,
+                "shape": list(c.inputs_target[0].shape),
+                "numerical_audit": aud,
+                "status": status,
+                "notes": notes,
+            }
+        )
+
+    if args.check_graph and torch.cuda.is_available():
+        sample_in = cases[0].inputs_target
+        g_res = check_cuda_graph_safety(target_fn, sample_in)
+        entries.append(
+            {
+                "id": "cuda_graph_safety",
+                "suite": "adversarial_audit",
+                "name": f"{args.target}:cuda_graph_safety",
+                "backend": "cuda",
+                "device_index": args.device,
+                "dtype": args.dtype,
+                "status": "pass" if g_res.safe else "fail",
+                "notes": g_res.error or "CUDA Graph capture and replay matched eager",
+            }
+        )
+
+    passed_cnt = sum(1 for e in entries if e["status"] == "pass")
+    failed_cnt = len(entries) - passed_cnt
+    report = {
+        "schema_version": "bench_report.v1",
+        "generated_at": utc_now_iso(),
+        "tool": {"name": "kernprobe", "version": __version__, "command": "kernprobe audit"},
+        "hardware": hw,
+        "methodology": {
+            "l2_flush": {"enabled": False, "buffer_bytes": 0},
+            "interleaved_ab": {"enabled": False},
+            "timer_backend": "cuda_event" if torch.cuda.is_available() else "cpu_chrono",
+        },
+        "benchmarks": entries,
+        "summary": {
+            "total_cases": len(entries),
+            "passed": passed_cnt,
+            "failed": failed_cnt,
+            "skipped": 0,
+            "overall_status": "pass" if failed_cnt == 0 else "fail",
+        },
+    }
+    errs = validate_report(report)
+    if errs:
+        raise RuntimeError(f"Generated invalid report: {errs}")
+    text = json.dumps(report, indent=2)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    return 0 if failed_cnt == 0 else 1
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    base_data = json.loads(Path(args.base).read_text(encoding="utf-8"))
+    target_data = json.loads(Path(args.target).read_text(encoding="utf-8"))
+    res = compare_reports(
+        base_data,
+        target_data,
+        regression_threshold_pct=args.threshold,
+        alpha=args.alpha,
+    )
+    fmt = args.format
+    if fmt == "auto":
+        if args.out and Path(args.out).suffix.lower() == ".json":
+            fmt = "json"
+        else:
+            fmt = "md"
+
+    rendered = json.dumps(res, indent=2) + "\n" if fmt == "json" else format_compare_markdown(res)
+    if args.out:
+        Path(args.out).write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered, end="")
+
+    if args.fail_on_regression and res["summary"]["has_regression"]:
+        return 1
+    return 0
+
+
+def _write_workbench_report(result: dict, markdown: str, args: argparse.Namespace) -> None:
+    if args.out:
+        Path(args.out).write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if args.md:
+        Path(args.md).write_text(markdown, encoding="utf-8")
+    if not args.out and not args.md:
+        print(markdown, end="")
+
+
+def _cmd_engine_diff(args: argparse.Namespace) -> int:
+    threshold = args.fail_on_regression
+    try:
+        if threshold is not None and (not math.isfinite(threshold) or threshold < 0 or args.mode == "trace-diff"):
+            raise ValueError("--fail-on-regression requires a nonnegative percentage and an engine run")
+        result = run_engine_diff(
+            mode=args.mode, fusionrt=args.fusionrt, llama=args.llama, model=args.model, prompt=args.prompt,
+            steps=args.steps, trace_a=args.trace_a, trace_b=args.trace_b,
+        )
+        _write_workbench_report(result, format_engine_diff_markdown(result), args)
+        deltas = [result.get(key) for key in ("prefill_delta_pct", "decode_delta_pct")]
+        if threshold is not None and all(delta is None for delta in deltas):
+            raise ValueError("No comparable throughput measurements for --fail-on-regression")
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    mismatch = args.fail_on_mismatch and not result.get("matched", result.get("exact_match"))
+    regression = threshold is not None and any(delta is not None and delta < -threshold for delta in deltas)
+    return int(mismatch or regression)
+
+
+def _cmd_roofline(args: argparse.Namespace) -> int:
+    try:
+        result = attribute_ops_roofline(read_json_object(args.profile), read_json_object(args.trace))
+        _write_workbench_report(result, format_roofline_markdown(result), args)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _resolve_companion_exe(explicit: str | None, repo_rel: str, bin_name: str) -> Path | None:
+    if explicit:
+        p = Path(explicit)
+        return p if p.exists() else None
+    ws_candidate = Path(__file__).resolve().parents[2] / repo_rel
+    if ws_candidate.exists():
+        return ws_candidate
+    found = shutil.which(bin_name)
+    return Path(found) if found else None
+
+
+def _cmd_suite(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    hw = collect_hardware_info(device_index=args.device)
+    inferpeak_exe = _resolve_companion_exe(args.inferpeak, "inferpeak/build/inferpeak.exe", "inferpeak")
+    fusionrt_exe = _resolve_companion_exe(args.fusionrt, "fusionrt/build/fusionrt.exe", "fusionrt")
+
+    dev0 = (hw.get("devices") or [{}])[0]
+    dev_name = dev0.get("name", "CPU")
+    dev_drv = dev0.get("driver_version") or hw.get("nvml_telemetry", {}).get("driver_version") or "n/a"
+
+    all_ok = True
+    lines = [
+        "# GPU Toolchain Suite Summary",
+        "",
+        f"- Generated: `{utc_now_iso()}`",
+        f"- Device: `{dev_name}` | Driver `{dev_drv}`",
+        "",
+        "## Stage Results",
+        "",
+    ]
+
+    if not args.skip_selftest:
+        st = run_fault_injection_suite(include_triton=not args.no_triton, include_vulkan=not args.no_vulkan)
+        lines.append(f"- `kernprobe selftest`: **{st['passed']}/{st['total']} passed** (`{'PASS' if st['all_passed'] else 'FAIL'}`)")
+        if not st["all_passed"]:
+            all_ok = False
+
+    prepare_suite_outputs(out_dir, inferpeak=bool(inferpeak_exe), fusionrt=bool(fusionrt_exe))
+    profile = out_dir / "device_profile.json"
+    profile_ready = False
+    if inferpeak_exe is not None:
+        ip_json = out_dir / "inferpeak.json"
+        ip_cmd = inferpeak_suite_command(inferpeak_exe, out_dir, args.quick)
+        rc = subprocess.run(ip_cmd, check=False).returncode
+        errs = validate_report(json.loads(ip_json.read_text(encoding="utf-8"))) if ip_json.exists() else ["missing inferpeak.json"]
+        profile_ready = rc == 0 and not errs and profile.is_file()
+        if not profile_ready:
+            profile.unlink(missing_ok=True)
+            all_ok = False
+        lines.append(f"- `inferpeak`: exit={rc}, schema=`{'VALID' if not errs else f'INVALID({len(errs)})'}` -> `{ip_json.name}`, `inferpeak.html`")
+        lines.append(f"- Device profile: {'`device_profile.json`' if profile_ready else 'unavailable'}")
+    else:
+        lines.append("- `inferpeak`: skipped (executable not found)")
+
+    if fusionrt_exe is not None:
+        fr_json = out_dir / "fusionrt_bench.json"
+        fr_cmd = [str(fusionrt_exe), "bench", "--suite", "all", "--output", str(fr_json)]
+        rc = subprocess.run(fr_cmd, check=False).returncode
+        errs = validate_report(json.loads(fr_json.read_text(encoding="utf-8"))) if fr_json.exists() else ["missing fusionrt_bench.json"]
+        if rc != 0 or errs:
+            all_ok = False
+        lines.append(f"- `fusionrt bench`: exit={rc}, schema=`{'VALID' if not errs else f'INVALID({len(errs)})'}` -> `{fr_json.name}`")
+        if rc == 0 and not errs and profile_ready:
+            try:
+                trace = run_suite_ops_trace(fusionrt_exe, out_dir)
+                lines.append(f"- `fusionrt run`: `{trace.name}`" if trace else "- `fusionrt run`: skipped (no GGUF found)")
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                all_ok = False
+                lines.append(f"- `fusionrt run`: failed ({exc})")
+    else:
+        lines.append("- `fusionrt`: skipped (executable not found)")
+
+    summary_path = out_dir / "suite_summary.md"
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Wrote unified suite summary: {summary_path}")
+    return 0 if all_ok else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="kernprobe", description="Cross-API GPU kernel differential auditor & microbenchmark platform")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_info = sub.add_parser("info", help="Print GPU/CPU hardware and NVML telemetry")
+    p_info.add_argument("--device", type=int, default=0)
+    p_info.set_defaults(func=_cmd_info)
+
+    p_val = sub.add_parser("validate", help="Validate a JSON report against bench_report.v1.json")
+    p_val.add_argument("report", help="Path to JSON report")
+    p_val.add_argument("--schema", default=None, help="Optional custom schema path")
+    p_val.set_defaults(func=_cmd_validate)
+
+    p_self = sub.add_parser("selftest", help="Run fault-injection self-tests on real GPU hardware")
+    p_self.add_argument("--json", action="store_true")
+    p_self.add_argument("--no-triton", action="store_true")
+    p_self.add_argument("--no-vulkan", action="store_true")
+    p_self.set_defaults(func=_cmd_selftest)
+
+    p_bench = sub.add_parser("bench", help="Run anti-noise microbenchmark with L2 flush and Graph split")
+    p_bench.add_argument("--target", required=True, help="Callable spec 'pkg.mod:fn' or 'file.py:fn'")
+    p_bench.add_argument("--baseline", default=None, help="Optional baseline callable for interleaved A-B-A-B")
+    p_bench.add_argument("--shape", default="129x71", help="Input tensor shape, e.g. 129x71")
+    p_bench.add_argument("--dtype", default="fp16")
+    p_bench.add_argument("--device", type=int, default=0)
+    p_bench.add_argument("--warmup", type=int, default=10)
+    p_bench.add_argument("--iters", type=int, default=50)
+    p_bench.add_argument("--no-l2-flush", action="store_true")
+    p_bench.add_argument("--no-graph-split", action="store_true")
+    p_bench.add_argument("--out", default=None)
+    p_bench.set_defaults(func=_cmd_bench)
+
+    p_aud = sub.add_parser("audit", help="Run adversarial differential audit against FP64 reference")
+    p_aud.add_argument("--target", required=True, help="Target callable spec 'pkg.mod:fn' or 'file.py:fn'")
+    p_aud.add_argument("--reference", required=True, help="FP64 reference callable spec")
+    p_aud.add_argument("--dtype", default="fp16")
+    p_aud.add_argument("--device", type=int, default=0)
+    p_aud.add_argument("--rel-l2", type=float, default=1e-2)
+    p_aud.add_argument("--min-sqnr", type=float, default=30.0)
+    p_aud.add_argument("--no-extremes", action="store_true")
+    p_aud.add_argument("--check-graph", action="store_true")
+    p_aud.add_argument("--shrink-dir", default=None)
+    p_aud.add_argument("--out", default=None)
+    p_aud.set_defaults(func=_cmd_audit)
+
+    p_cmp = sub.add_parser("compare", help="Compare two bench_report.v1.json files statistically")
+    p_cmp.add_argument("base", help="Baseline bench_report.v1.json path")
+    p_cmp.add_argument("target", help="Candidate bench_report.v1.json path")
+    p_cmp.add_argument("--out", default=None, help="Output .md or .json file path")
+    p_cmp.add_argument("--format", choices=["auto", "md", "json"], default="auto")
+    p_cmp.add_argument("--threshold", type=float, default=5.0, help="Regression/improvement percent threshold (default: 5.0)")
+    p_cmp.add_argument("--alpha", type=float, default=0.05, help="Significance alpha level (default: 0.05)")
+    p_cmp.add_argument("--fail-on-regression", action="store_true", help="Exit non-zero if any regression is detected")
+    p_cmp.set_defaults(func=_cmd_compare)
+
+    p_engine = sub.add_parser("engine-diff", help="Compare inference engines or locate the first divergent layer")
+    p_engine.add_argument("--mode", choices=ENGINE_DIFF_MODES, default="vs-llama")
+    p_engine.add_argument("--fusionrt", help="Path to the fusionrt executable")
+    p_engine.add_argument("--llama", help="Path to llama-completion (defaults to PATH)")
+    p_engine.add_argument("--model", help="Path to the GGUF model")
+    p_engine.add_argument("--prompt")
+    p_engine.add_argument("--steps", type=int, default=16)
+    p_engine.add_argument("--trace-a", help="Reference layer trace JSON")
+    p_engine.add_argument("--trace-b", help="Candidate layer trace JSON")
+    p_engine.add_argument("--out", help="Write the JSON summary to this path")
+    p_engine.add_argument("--md", help="Write the Markdown report to this path")
+    p_engine.add_argument("--fail-on-mismatch", action="store_true")
+    p_engine.add_argument("--fail-on-regression", type=float, metavar="PCT", help="Fail on a throughput drop greater than PCT")
+    p_engine.set_defaults(func=_cmd_engine_diff)
+
+    p_roofline = sub.add_parser("roofline", help="Rank per-op GPU bottlenecks against measured hardware ceilings")
+    p_roofline.add_argument("--profile", required=True, help="inferpeak device profile or benchmark report JSON")
+    p_roofline.add_argument("--trace", required=True, help="fusionrt per-op trace JSON")
+    p_roofline.add_argument("--out", help="Write the JSON summary to this path")
+    p_roofline.add_argument("--md", help="Write the Markdown report to this path")
+    p_roofline.set_defaults(func=_cmd_roofline)
+
+    p_suite = sub.add_parser("suite", help="Run kernprobe + inferpeak + fusionrt unified pipeline and validate reports")
+    p_suite.add_argument("--out-dir", default="./suite_out", help="Output directory for validated reports")
+    p_suite.add_argument("--device", type=int, default=0)
+    p_suite.add_argument("--inferpeak", default=None, help="Path to inferpeak executable")
+    p_suite.add_argument("--fusionrt", default=None, help="Path to fusionrt executable")
+    p_suite.add_argument("--quick", action="store_true", help="Pass --quick to inferpeak")
+    p_suite.add_argument("--skip-selftest", action="store_true")
+    p_suite.add_argument("--no-triton", action="store_true")
+    p_suite.add_argument("--no-vulkan", action="store_true")
+    p_suite.set_defaults(func=_cmd_suite)
+
+    p_mcp = sub.add_parser("mcp", help="Run stdio JSON-RPC 2.0 MCP server")
+    p_mcp.set_defaults(func=lambda _args: run_mcp_stdio())
+
+    p_ui = sub.add_parser("ui", help="Launch unified 3-in-1 local WebUI dashboard")
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=8765)
+    p_ui.add_argument("--data-dir", default=None, help="Directory holding inferpeak.json & fusionrt_bench.json")
+    p_ui.add_argument("--inferpeak", default=None)
+    p_ui.add_argument("--fusionrt", default=None)
+    p_ui.add_argument("--llama-dir", default=None, help="Directory containing llama-completion.exe / llama-bench.exe")
+    p_ui.add_argument("--device", type=int, default=0)
+    p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open the browser")
+    p_ui.set_defaults(
+        func=lambda args: run_webui(
+            build_ui_config(
+                data_dir=args.data_dir,
+                inferpeak=args.inferpeak,
+                fusionrt=args.fusionrt,
+                llama_dir=args.llama_dir,
+                device_index=args.device,
+            ),
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
+        )
+    )
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

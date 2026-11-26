@@ -1,0 +1,1675 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#FAF9F5">
+<link rel="icon" href="data:,">
+<title>GPU 算子工作台 · Silicon Bench</title>
+<style>
+  :root {
+    color-scheme: light;
+    --paper: #FAF9F5;
+    --paper-bright: #FFFFFF;
+    --paper-dim: #F4F2EC;
+    --inset: #F7F5EE;
+    --ink: #191918;
+    --ink-2: #5E5D59;
+    --ink-3: #6E6C65;
+    --muted: #8A8880;
+    --rule: #E8E5DC;
+    --signal: #D97757;
+    --signal-hover: #C56343;
+    --signal-ink: #94422E;
+    --signal-soft: rgba(217, 119, 87, 0.12);
+    --moss: #2F6F4E;
+    --moss-soft: #EAF4EE;
+    --ochre: #805722;
+    --ochre-soft: #F8F0DF;
+    --crimson: #B54436;
+    --crimson-soft: #FBEDEB;
+    --elevation: 0 1px 2px rgba(20, 20, 19, 0.04), 0 8px 24px rgba(20, 20, 19, 0.03);
+    --focus: 0 0 0 3px rgba(217, 119, 87, 0.18);
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --serif: "Source Serif 4", "Newsreader", Georgia, "Noto Serif SC", "Songti SC", "SimSun", serif;
+    --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html { scrollbar-gutter: stable; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 14px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono, .num, .fig-num, .fig-sub, .hw-ticker, .crt-metrics, .crt-ids, .chart-readout {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  :focus-visible { outline: 2px solid var(--signal-ink); outline-offset: 3px; }
+  ::selection { background: var(--signal-soft); }
+
+  .shell {
+    max-width: 1220px;
+    margin-inline: auto;
+    padding: 44px 28px 36px;
+  }
+  .masthead {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: end;
+    gap: 24px;
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .kicker {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin-bottom: 12px;
+    color: var(--ink-2);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .kicker-mark {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    color: var(--signal-ink);
+    background: var(--signal-soft);
+    border-radius: 9px;
+  }
+  .kicker-mark svg { width: 17px; height: 17px; }
+  .masthead h1 {
+    margin: 0;
+    font: 600 clamp(34px, 4vw, 56px)/1.08 var(--serif);
+    letter-spacing: -0.045em;
+  }
+  .masthead-right {
+    display: grid;
+    justify-items: end;
+    gap: 10px;
+  }
+  .hw-ticker {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px 14px;
+    color: var(--ink-2);
+    font-size: 11.5px;
+  }
+  .hw-device {
+    flex-basis: 100%;
+    text-align: right;
+    color: var(--ink);
+    font: 600 13px/1.45 var(--sans);
+  }
+  .hw-ticker b { color: var(--ink); font-weight: 600; }
+  .stamp-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .stamp {
+    display: inline-flex;
+    width: fit-content;
+    max-width: 100%;
+    align-items: center;
+    border-radius: 999px;
+    padding: 3px 10px;
+    background: var(--paper-dim);
+    color: var(--ink-2);
+    font: 600 11px/1.5 var(--mono);
+    overflow-wrap: anywhere;
+  }
+  .stamp.ok { color: var(--moss); background: var(--moss-soft); }
+  .stamp.warn { color: var(--ochre); background: var(--ochre-soft); }
+  .stamp.err { color: var(--crimson); background: var(--crimson-soft); }
+  .stamp.sig { color: var(--signal-ink); background: var(--signal-soft); }
+
+  .nav-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px 20px;
+    margin: 20px 0 28px;
+  }
+  .nav-tabs, .seg-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    background: var(--paper-dim);
+    border: 1px solid var(--rule);
+    padding: 4px;
+    border-radius: 999px;
+  }
+  .nav-btn, .seg-btn {
+    appearance: none;
+    display: inline-flex;
+    justify-content: center;
+    align-items: baseline;
+    gap: 7px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 8px 13px;
+    background: transparent;
+    color: var(--ink-2);
+    font: 600 13px/1.4 var(--sans);
+    cursor: pointer;
+    transition: background-color 160ms, color 160ms, box-shadow 160ms;
+  }
+  .nav-btn .num { color: var(--ink-3); font-size: 10px; }
+  .nav-btn:hover, .seg-btn:hover { color: var(--ink); background: var(--inset); }
+  .nav-btn.active, .seg-btn.active {
+    color: var(--ink);
+    background: var(--paper-bright);
+    border-color: var(--rule);
+    box-shadow: 0 1px 4px rgba(20, 20, 19, 0.08);
+  }
+  .nav-btn.active .num { color: var(--signal-ink); }
+
+  .btn {
+    appearance: none;
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 40px;
+    padding: 8px 15px;
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background: var(--paper-bright);
+    color: var(--ink);
+    font: 600 13px/1.35 var(--sans);
+    text-decoration: none;
+    cursor: pointer;
+    transition: background-color 160ms, box-shadow 160ms, transform 160ms;
+  }
+  .btn-sm { min-height: 36px; padding: 7px 12px; font-size: 12px; }
+  .btn:hover:not(:disabled) {
+    background: var(--inset);
+    box-shadow: 0 3px 8px rgba(20, 20, 19, 0.08);
+    transform: translateY(-1px);
+  }
+  .btn:active:not(:disabled) { transform: translateY(0); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-signal { color: #211612; background: var(--signal); border-color: transparent; }
+  .btn-signal:hover:not(:disabled) { background: var(--signal-hover); }
+  .btn-ink { color: var(--paper-bright); background: var(--ink); border-color: transparent; }
+  .btn-ink:hover:not(:disabled) { background: #34332F; }
+  .notice {
+    display: none;
+    padding: 10px 14px;
+    margin: 0 0 16px;
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background: var(--inset);
+    color: var(--ink-2);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .notice.visible { display: block; }
+  .notice.done { border-color: transparent; color: var(--moss); background: var(--moss-soft); }
+  .notice.error { border-color: transparent; color: var(--crimson); background: var(--crimson-soft); }
+  .tab-panel:not(.active) { display: none; }
+
+  .hero-figures, .split-5-7, .split-6-6, .lab-bench {
+    display: grid;
+    gap: 22px;
+    margin-bottom: 22px;
+  }
+  .hero-figures { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .split-5-7 { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
+  .split-6-6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fig, .sheet, .lab-bench {
+    min-width: 0;
+    background: var(--paper-bright);
+    border: 1px solid var(--rule);
+    box-shadow: var(--elevation);
+  }
+  .fig { border-radius: 14px; padding: 19px 20px; }
+  .fig-label { margin-bottom: 8px; color: var(--ink-2); font-size: 12px; font-weight: 600; }
+  .fig-num {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    margin-bottom: 7px;
+    font-size: clamp(23px, 3vw, 34px);
+    font-weight: 650;
+    letter-spacing: -0.055em;
+    line-height: 1.1;
+  }
+  .fig-num .unit { color: var(--ink-3); font-size: 12px; font-weight: 500; letter-spacing: 0; }
+  .fig-num .stamp { align-self: center; letter-spacing: 0; }
+  .fig-num.gain { color: var(--moss); }
+  .fig-sub { color: var(--ink-2); font-size: 11.5px; overflow-wrap: anywhere; }
+
+  .sheet, .lab-bench { border-radius: 18px; }
+  .sheet { padding: 24px; }
+  .sheet-head, .sec-head, .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px 16px;
+  }
+  .sheet-head { margin-bottom: 8px; }
+  .sheet-title, .sec-head h2, .filter-title {
+    margin: 0;
+    font: 600 23px/1.25 var(--serif);
+    letter-spacing: -0.025em;
+  }
+  .sec-head { margin-bottom: 14px; }
+  .sec-head h2 { font-size: 26px; }
+  .sheet-tag, .meta { color: var(--ink-3); font-size: 12px; overflow-wrap: anywhere; }
+  .sheet-desc { margin: 0 0 16px; color: var(--ink-2); font-size: 13px; }
+  .sheet-desc:last-child { margin: 12px 0 0; }
+
+  .table-wrap, .svg-box {
+    border: 1px solid var(--rule);
+    border-radius: 12px;
+    overflow-x: auto;
+    scrollbar-color: #C8C3B8 transparent;
+  }
+  .table-wrap { margin-bottom: 22px; background: var(--paper-bright); }
+  .sheet .table-wrap { margin-bottom: 0; }
+  .data-tbl, .dev-matrix {
+    width: 100%;
+    border-spacing: 0;
+    font-size: 12.5px;
+  }
+  .data-tbl { min-width: 580px; }
+  .data-tbl th, .data-tbl td, .dev-matrix th, .dev-matrix td {
+    padding: 10px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--rule);
+  }
+  .data-tbl th, .dev-matrix th {
+    color: var(--ink-2);
+    background: var(--inset);
+    font: 600 11.5px/1.45 var(--sans);
+    white-space: nowrap;
+  }
+  .data-tbl td { overflow-wrap: anywhere; }
+  .data-tbl .num, .dev-matrix .num { text-align: right; white-space: nowrap; }
+  .data-tbl .nowrap { white-space: nowrap; }
+  .data-tbl tr:last-child td, .dev-matrix tr:last-child td { border-bottom: 0; }
+  .data-tbl tbody tr:hover, .dev-matrix tbody tr:hover { background: var(--paper); }
+  .dev-matrix { min-width: 355px; }
+  .dev-matrix th, .dev-matrix td { padding-inline: 9px; }
+  .dev-matrix td:first-child { overflow-wrap: anywhere; }
+  .device-name { font-weight: 600; }
+  .device-name + .meta { font-size: 11px; }
+  .bw-track, .bw-fill, .util-track, .util-fill { border-radius: 999px; }
+  .bw-track, .util-track { background: var(--paper-dim); overflow: hidden; }
+  .bw-track { width: min(100%, 145px); height: 5px; margin-top: 6px; }
+  .bw-fill, .util-fill { height: 100%; background: var(--ink-3); }
+  .bw-fill.cuda { background: var(--signal); }
+  .bw-fill.vk { background: var(--ink); }
+  .utilization { display: inline-grid; justify-items: end; gap: 4px; }
+  .util-track { width: 64px; height: 5px; }
+  .util-fill { display: block; background: var(--moss); }
+
+  .svg-box { position: relative; background: var(--inset); }
+  .svg-box svg { width: 100%; height: auto; display: block; min-width: 430px; }
+  #svg-cache svg { min-width: 570px; }
+  .cache-compact { display: none; }
+  #svg-dumbbell svg { min-width: 820px; }
+  .svg-box text { font-variant-numeric: tabular-nums; }
+  .chart-label { font-family: var(--sans); fill: var(--ink-2); }
+  .chart-number { font-family: var(--mono); fill: var(--ink); }
+  .chart-grid { stroke: var(--rule); }
+  .cache-dot { pointer-events: none; }
+  .cache-hit { outline: none; cursor: crosshair; }
+  .cache-pair:is(:hover, :focus-within) .cache-dot {
+    r: 6px;
+    stroke: var(--signal-ink);
+    stroke-width: 2px;
+  }
+  .chart-tip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 12px;
+    min-height: 36px;
+    margin-top: 10px;
+    padding: 7px 11px;
+    border-radius: 10px;
+    background: var(--paper-dim);
+    color: var(--ink-2);
+    font-size: 12px;
+  }
+  .chart-tip b { color: var(--ink); }
+
+  .lab-bench { grid-template-columns: 300px minmax(0, 1fr); }
+  .dial-rack {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
+    padding: 24px;
+    border-right: 1px solid var(--rule);
+    border-radius: 18px 0 0 18px;
+    background: var(--inset);
+  }
+  .field-pair { display: grid; grid-template-columns: minmax(0, 1fr) 82px; gap: 10px; }
+  .field-lbl { display: block; margin-bottom: 5px; color: var(--ink-2); font-size: 12px; font-weight: 600; }
+  select, input[type="number"], input[type="text"], textarea {
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 10px;
+    color: var(--ink);
+    background: var(--paper-bright);
+    border: 1px solid #D7D2C6;
+    border-radius: 10px;
+    font: 13px/1.5 var(--sans);
+  }
+  input[type="number"] { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  select:focus, input[type="number"]:focus, input[type="text"]:focus, textarea:focus {
+    outline: none;
+    border-color: var(--signal);
+    box-shadow: var(--focus);
+  }
+  .switch-rack, .preset-list { display: grid; gap: 6px; }
+  .switch-rack {
+    padding: 8px 11px;
+    background: var(--paper-bright);
+    border: 1px solid var(--rule);
+    border-radius: 12px;
+  }
+  .switch-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .switch-row input { position: absolute; opacity: 0; pointer-events: none; }
+  .rocker {
+    position: relative;
+    flex: none;
+    width: 32px;
+    height: 18px;
+    border-radius: 999px;
+    background: #D7D2C6;
+    transition: background-color 160ms;
+  }
+  .rocker::after {
+    content: "";
+    position: absolute;
+    inset: 3px auto auto 3px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--paper-bright);
+    box-shadow: 0 1px 2px #19191824;
+    transition: transform 160ms;
+  }
+  .switch-row input:checked + .rocker { background: var(--signal-hover); }
+  .switch-row input:checked + .rocker::after { transform: translateX(14px); }
+  .switch-row input:focus-visible + .rocker { outline: 2px solid var(--signal-ink); outline-offset: 2px; }
+  .preset-btn { text-align: left; justify-content: flex-start; font-weight: 500; }
+  .dial-actions { display: grid; gap: 8px; margin-top: auto; }
+  .crt-deck { display: flex; flex-direction: column; gap: 20px; min-width: 0; padding: 24px 24px 24px 0; }
+  .prompt-actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+  #chat-prompt { display: block; min-height: 106px; margin-bottom: 12px; resize: vertical; }
+  #chat-running-hint { color: var(--ink-3); font-size: 11.5px; }
+  .crt-screen {
+    flex: 1;
+    min-height: 235px;
+    padding: 16px;
+    border: 1px solid var(--rule);
+    border-radius: 14px;
+    background: var(--inset);
+  }
+  .crt-bar, .crt-pane-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px 12px;
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .crt-diff { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .crt-diff:has(#llama-card[hidden]) { grid-template-columns: 1fr; }
+  .crt-pane { min-width: 0; padding: 14px; border: 1px solid var(--rule); border-radius: 12px; background: var(--paper-bright); }
+  #fr-badge { color: var(--signal-ink); }
+  .crt-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 12px; color: var(--ink-2); font-size: 11.5px; }
+  .crt-metrics b { color: var(--ink); }
+  .crt-metrics .hi { color: var(--signal-ink); }
+  .crt-pre { margin: 0; color: var(--ink); font: 14px/1.65 var(--sans); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .crt-ids { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--rule); color: var(--ink-3); font-size: 11px; overflow-wrap: anywhere; }
+  .crt-ids:empty { display: none; }
+
+  .filter-bar { align-items: center; margin-bottom: 14px; }
+  .seg-btn { padding: 5px 10px; font-size: 12px; }
+  #roofline-panel td:nth-child(2) { white-space: nowrap; }
+  .details-col { max-width: 500px; }
+  .workbench-sheet { margin-bottom: 22px; }
+  .workbench-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+    gap: 12px;
+    margin: 14px 0 0;
+  }
+  #profile-metrics > div { min-width: 0; padding: 12px; border: 1px solid var(--rule); border-radius: 12px; background: var(--inset); }
+  .workbench-fields dd { margin: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  .history-save { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 16px 0; }
+  .history-save label { flex: 1 1 220px; max-width: 420px; }
+  .scroll-table { max-height: 420px; overflow: auto; }
+  .scroll-table th { position: sticky; top: 0; }
+  .history-table { margin-top: 14px; }
+  .empty-well {
+    padding: 24px 16px;
+    border: 1px dashed #DED9CB;
+    border-radius: 12px;
+    background: var(--inset);
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.6;
+    text-align: center;
+  }
+  .svg-box .empty-well, .crt-screen .empty-well { border: 0; }
+  .colophon {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px 14px;
+    margin-top: 28px;
+    padding-top: 14px;
+    border-top: 1px solid var(--rule);
+    color: var(--ink-3);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 1080px) {
+    .split-5-7 { grid-template-columns: minmax(0, 1fr); }
+    .split-5-7 .sheet:last-child { grid-row: 1; }
+  }
+  @media (max-width: 900px) {
+    .shell { padding: 28px 20px; }
+    .hero-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .split-6-6 { grid-template-columns: minmax(0, 1fr); }
+    .lab-bench { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .dial-rack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 0; border-bottom: 1px solid var(--rule); border-radius: 18px 18px 0 0; }
+    .dial-actions { grid-column: 1 / -1; }
+    .crt-deck { padding: 24px; }
+  }
+  @media (max-width: 700px) {
+    #svg-cache svg { min-width: 0; }
+    .cache-wide, .cache-dense-tick { display: none; }
+    .cache-compact { display: inline; }
+    #svg-cache .cache-number, #svg-cache .cache-compact { font-size: 18px; }
+  }
+  @media (max-width: 620px) {
+    .shell { padding: 22px 14px; }
+    .masthead { grid-template-columns: minmax(0, 1fr); gap: 14px; padding-bottom: 16px; }
+    .masthead-right { justify-items: start; }
+    .hw-ticker { justify-content: flex-start; }
+    .hw-device { text-align: left; }
+    .nav-strip { margin: 14px 0 22px; }
+    .nav-tabs { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-radius: 18px; }
+    .nav-btn { gap: 4px; padding: 8px 3px; font-size: 12px; }
+    .fig, .sheet, .dial-rack, .crt-deck { padding: 16px; }
+    .fig-num { gap: 4px; }
+    .sheet-title, .sec-head h2, .filter-title { font-size: 21px; }
+    .dial-rack, .crt-diff { grid-template-columns: minmax(0, 1fr); }
+    .dev-matrix { min-width: 0; }
+    .dev-matrix th, .dev-matrix td { padding-inline: 7px; }
+    .dev-matrix th.num { white-space: normal; }
+    #profile-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #profile-metrics > div:last-child { grid-column: 1 / -1; }
+    .history-save label { flex-basis: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="masthead">
+    <div>
+      <div class="kicker">
+        <span class="kicker-mark" aria-hidden="true">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14h4V9h5V5h5M3 17h14"/></svg>
+        </span>
+        <span>Silicon Bench</span>
+      </div>
+      <h1>GPU 算子工作台</h1>
+    </div>
+    <div class="masthead-right">
+      <div class="hw-ticker" id="hw-ticker">正在探查本机硬件与跑分档案...</div>
+      <div class="stamp-group" id="top-stamps"></div>
+    </div>
+  </header>
+
+  <nav class="nav-strip">
+    <div class="nav-tabs" role="tablist" aria-label="工作台">
+      <button class="nav-btn active" id="nav-hardware" data-tab="tab-hardware" role="tab" aria-controls="tab-hardware" aria-selected="true"><span class="num">01</span> 硬件摸底与缓存边界</button>
+      <button class="nav-btn" id="nav-chat" data-tab="tab-chat" role="tab" aria-controls="tab-chat" aria-selected="false"><span class="num">02</span> 真机推理与同框对拍</button>
+      <button class="nav-btn" id="nav-bench" data-tab="tab-bench" role="tab" aria-controls="tab-bench" aria-selected="false"><span class="num">03</span> 融合加速与排雷自检</button>
+      <button class="nav-btn" id="nav-history" data-tab="tab-history" role="tab" aria-controls="tab-history" aria-selected="false"><span class="num">04</span> 历史快照</button>
+    </div>
+    <div class="stamp-group">
+      <button id="btn-run-suite" class="btn btn-signal btn-sm">重跑全套体检</button>
+      <a href="/raw/inferpeak.html" target="_blank" rel="noopener" class="btn btn-sm">inferpeak 原表 ↗</a>
+    </div>
+  </nav>
+
+  <div id="suite-status" class="notice"></div>
+
+  <!-- PANEL 01 -->
+  <section id="tab-hardware" role="tabpanel" aria-labelledby="nav-hardware" class="tab-panel active">
+    <div class="hero-figures" id="hero-figures"></div>
+
+    <div id="device-profile" class="sheet workbench-sheet" hidden>
+      <h2 class="sheet-title">设备校准档案</h2>
+      <dl id="profile-metrics" class="workbench-fields"></dl>
+    </div>
+
+    <div class="split-5-7">
+      <div class="sheet">
+        <div class="sheet-head">
+          <h3 class="sheet-title">设备带宽与算力对照</h3>
+        </div>
+        <p class="sheet-desc" id="device-desc">GPU 与多核 CPU 的实测带宽</p>
+        <div class="table-wrap">
+          <table class="dev-matrix">
+            <thead>
+              <tr><th>计算后端与设备</th><th class="num">实测带宽</th><th class="num">FP16 峰值</th><th class="num">L2/L3</th></tr>
+            </thead>
+            <tbody id="dev-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="sheet">
+        <div class="sheet-head">
+          <h3 class="sheet-title">L2 缓存到显存带宽阶梯</h3>
+        </div>
+        <p class="sheet-desc" id="cache-desc"></p>
+        <div class="svg-box" id="svg-cache"></div>
+        <div class="chart-tip" id="tip-cache" hidden></div>
+      </div>
+    </div>
+
+    <div class="split-6-6">
+      <div class="sheet">
+        <div class="sheet-head">
+          <h3 class="sheet-title" id="gemm-title">矩阵乘算力对比 (GEMM)</h3>
+        </div>
+        <p class="sheet-desc">长提示词首字计算上限：INT8 / BF16 / FP16 Tensor Core 对比 FP32</p>
+        <div class="svg-box" id="svg-gemm"></div>
+      </div>
+
+      <div class="sheet">
+        <div class="sheet-head">
+          <h3 class="sheet-title" id="gemv-title">单字解码等效带宽 (GEMV)</h3>
+        </div>
+        <p class="sheet-desc">按 1 个 token 读取整层权重矩阵：FP16、Q8_0 与 Q4_0 在 CUDA / Vulkan / CPU 下的效率</p>
+        <div class="svg-box" id="svg-gemv"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PANEL 02 -->
+  <section id="tab-chat" role="tabpanel" aria-labelledby="nav-chat" class="tab-panel">
+    <div class="lab-bench">
+      <div class="dial-rack">
+        <div>
+          <label class="field-lbl" for="chat-model">本地量化模型 (GGUF)</label>
+          <select id="chat-model"></select>
+        </div>
+        <div class="field-pair">
+          <div>
+            <label class="field-lbl" for="chat-backend">推理后端</label>
+            <select id="chat-backend">
+              <option value="cuda">CUDA</option>
+              <option value="vulkan">Vulkan:0</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-lbl" for="chat-steps">最大步数</label>
+            <input id="chat-steps" type="number" min="1" max="512" value="64">
+          </div>
+        </div>
+
+        <div>
+          <span class="field-lbl">执行开关</span>
+          <div class="switch-rack">
+            <label class="switch-row"><span>CUDA Graph 整图捕获</span><input id="chat-graph" type="checkbox" checked><span class="rocker"></span></label>
+            <label class="switch-row"><span>ChatML 对话模板</span><input id="chat-chatml" type="checkbox" checked><span class="rocker"></span></label>
+            <label class="switch-row"><span>忽略 EOS 跑满步数</span><input id="chat-ignore-eos" type="checkbox"><span class="rocker"></span></label>
+            <label class="switch-row"><span>同题跑 llama.cpp 对拍</span><input id="chat-llama" type="checkbox" checked><span class="rocker"></span></label>
+          </div>
+        </div>
+
+        <div>
+          <span class="field-lbl">预设测试题</span>
+          <div class="preset-list">
+            <button class="btn btn-sm preset-btn" data-prompt="Explain GPU kernel fusion in one sentence:">A · Explain GPU kernel fusion</button>
+            <button class="btn btn-sm preset-btn" data-prompt="What is 17 + 25? Answer with the number and one brief sentence.">B · 算术检验 17 + 25</button>
+            <button class="btn btn-sm preset-btn" data-prompt="用一两句大白话解释：为什么大模型生成单个字时卡在显存带宽？">C · 中文：带宽瓶颈</button>
+          </div>
+        </div>
+
+        <div class="dial-actions">
+          <span id="tools-status-pill" class="stamp">检测推理二进制...</span>
+          <button id="btn-speed-race" class="btn">运行引擎速度赛跑</button>
+        </div>
+      </div>
+
+      <div class="crt-deck">
+        <div class="prompt-deck">
+          <label class="field-lbl" for="chat-prompt">输入提示词 · GREEDY 确定性采样 (--temp 0 --top-k 1)</label>
+          <textarea id="chat-prompt">Explain GPU kernel fusion in one sentence:</textarea>
+          <div class="prompt-actions">
+            <button id="btn-chat-run" class="btn btn-signal">执行推理并对比输出</button>
+            <span id="chat-running-hint" class="mono">等待指令</span>
+          </div>
+        </div>
+
+        <div class="crt-screen">
+          <div id="chat-status" class="notice" role="status"></div>
+          <div id="chat-idle" class="empty-well">
+            执行推理后，这里会显示 fusionrt 与 llama.cpp 的输出对比、生成速度和 Token ID。
+          </div>
+          <div id="chat-results" style="display:none;">
+            <div class="crt-bar">
+              <div id="parity-banner"></div>
+              <span class="meta">确定性采样对拍</span>
+            </div>
+            <div class="crt-diff">
+              <div class="crt-pane">
+                <div class="crt-pane-head">
+                  <strong>fusionrt</strong>
+                  <span id="fr-badge" class="stamp sig">CUDA</span>
+                </div>
+                <div id="fr-metrics" class="crt-metrics"></div>
+                <pre id="fr-output" class="crt-pre"></pre>
+                <div id="fr-token-ids" class="crt-ids"></div>
+              </div>
+              <div class="crt-pane" id="llama-card">
+                <div class="crt-pane-head">
+                  <strong>llama.cpp (参考基准)</strong>
+                  <span id="llama-badge" class="stamp">CUDA</span>
+                </div>
+                <div id="llama-metrics" class="crt-metrics"></div>
+                <pre id="llama-output" class="crt-pre"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="race-status" class="notice"></div>
+    <div class="sec-head">
+      <h2>引擎速度赛跑</h2>
+      <span class="meta mono" id="race-meta">尚未在当前会话运行同框赛跑</span>
+    </div>
+    <div id="race-empty" class="empty-well">CUDA Graph 与 llama.cpp 使用相同的热身跑分配置，未融合 Eager 和 Vulkan 作为单次运行参考。</div>
+    <div id="race-content" style="display:none;">
+      <div class="split-6-6">
+        <div class="sheet">
+          <div class="sheet-head"><h3 class="sheet-title">Decode 单字生成速度</h3><span class="sheet-tag">TOK/S</span></div>
+          <div class="svg-box" id="svg-race-decode"></div>
+        </div>
+        <div class="sheet">
+          <div class="sheet-head"><h3 class="sheet-title">Prefill 提示词阅读速度</h3><span class="sheet-tag">TOK/S</span></div>
+          <div class="svg-box" id="svg-race-prefill"></div>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-tbl">
+          <thead>
+            <tr><th>引擎方案</th><th class="num">Decode (tok/s)</th><th class="num">Prefill (tok/s)</th><th class="num">Prefill 耗时</th><th class="num">Decode 耗时</th></tr>
+          </thead>
+          <tbody id="race-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- PANEL 03 -->
+  <section id="tab-bench" role="tabpanel" aria-labelledby="nav-bench" class="tab-panel">
+    <div id="roofline-panel" class="sheet workbench-sheet" hidden>
+      <div class="sheet-head">
+        <h3 class="sheet-title">算子 Roofline 瓶颈排行</h3>
+        <span class="sheet-tag mono" id="roofline-context"></span>
+      </div>
+      <p class="sheet-desc" id="roofline-estimate" hidden></p>
+      <div class="table-wrap scroll-table" tabindex="0" role="region" aria-label="算子 Roofline 瓶颈排行">
+        <table class="data-tbl">
+          <thead>
+            <tr><th>算子</th><th>瓶颈</th><th>内存层级</th><th class="num">总耗时</th><th class="num">耗时占比</th><th class="num">单次耗时</th><th class="num">等效 GB/s</th><th class="num">带宽参考占比</th><th class="num">实测 TFLOP/s</th><th class="num">FLOP/B</th><th class="num">实测 / 上限</th><th class="num">端到端提速</th></tr>
+          </thead>
+          <tbody id="roofline-tbody"></tbody>
+        </table>
+      </div>
+      <p class="sheet-desc">端到端提速按单个算子达到实测上限的 80% 估算。</p>
+    </div>
+
+    <div class="sec-head">
+      <h2>算子融合优化前后跃迁 (优化前 → 优化后)</h2>
+      <span class="meta mono" id="fusionrt-meta-line">载入基准报告中...</span>
+    </div>
+
+    <div class="sheet" style="margin-bottom:22px;">
+      <div class="sheet-head">
+        <h3 class="sheet-title">同卡优化前后耗时跃迁与加速倍率 (哑铃对比图 · 越靠左越快)</h3>
+        <span class="sheet-tag" id="fusionrt-summary-tag">-</span>
+      </div>
+      <p class="sheet-desc">空心点是优化前基线，实心点是融合或 CUDA Graph 后的耗时。绿色表示提速，红色表示回退。</p>
+      <div class="svg-box" id="svg-dumbbell"></div>
+    </div>
+
+    <div class="sheet workbench-sheet">
+      <div class="filter-bar">
+        <h3 class="filter-title" id="fusionrt-ledger-title">融合微基准台账</h3>
+        <div class="seg-group">
+          <button class="seg-btn active" data-suite="all" id="fusionrt-all">全部</button>
+          <button class="seg-btn" data-suite="fusions">单算子融合</button>
+          <button class="seg-btn" data-suite="blocks">整层 Block</button>
+          <button class="seg-btn" data-suite="vulkan">Vulkan</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-tbl">
+          <thead>
+            <tr><th>分组</th><th>测试项</th><th class="num">中位耗时</th><th class="num">等效带宽 / 峰值占比</th><th>基线项</th><th class="num">加速比</th></tr>
+          </thead>
+          <tbody id="fusionrt-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="sheet workbench-sheet">
+      <div class="sec-head">
+        <h2 id="selftest-title">算子故障注入自检</h2>
+        <div class="stamp-group">
+          <button id="btn-run-selftest" class="btn btn-ink btn-sm">运行排雷自检</button>
+        </div>
+      </div>
+      <div id="selftest-status" class="notice"></div>
+      <div id="selftest-empty" class="empty-well">点击「运行排雷自检」，查看故障检出结果。</div>
+      <div id="selftest-table-wrap" class="table-wrap" style="display:none;">
+        <table class="data-tbl">
+          <thead>
+            <tr><th>用例 ID</th><th>故障注入类别</th><th>后端</th><th>结果</th><th>拦截证据</th></tr>
+          </thead>
+          <tbody id="selftest-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-history" role="tabpanel" aria-labelledby="nav-history" class="tab-panel">
+    <div class="sheet workbench-sheet">
+      <div class="sheet-head">
+        <h2 class="sheet-title">历史快照与性能变化</h2>
+      </div>
+      <form id="history-form" class="history-save">
+        <label>
+          <span class="field-lbl">快照名称</span>
+          <input id="snapshot-label" type="text" required>
+        </label>
+        <button id="btn-save-snapshot" class="btn btn-signal" type="submit">保存快照</button>
+      </form>
+      <div id="history-status" class="notice" role="status"></div>
+      <div id="history-empty" class="empty-well">保存两份快照后即可比较性能变化。</div>
+      <div id="history-compare" hidden>
+        <div class="workbench-fields">
+          <label><span class="field-lbl">基线快照</span><select id="snapshot-base"></select></label>
+          <label><span class="field-lbl">目标快照</span><select id="snapshot-target"></select></label>
+        </div>
+        <div class="table-wrap scroll-table history-table" tabindex="0" role="region" aria-label="快照差异">
+          <table class="data-tbl">
+            <thead>
+              <tr><th>指标</th><th class="num">基线</th><th class="num">目标</th><th class="num">变化</th><th>状态</th></tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="colophon">
+    <span id="colophon-left">LOCAL ZERO-CLOUD INSTRUMENT</span>
+    <span id="colophon-right" class="mono">bench_report.v1</span>
+  </footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  let APP_STATE = null;
+  let ACTIVE_SUITE = "all";
+  let historyDiffRequest = 0;
+
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n, d = 1) => (n === null || n === undefined || Number.isNaN(Number(n))) ? "-" : Number(n).toFixed(d);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+  const mib = (bytes) => `${Number((bytes / 1024 ** 2).toFixed(2))} MiB`;
+
+  function setStatus(id, kind, msg) {
+    const el = $(id);
+    if (!msg) { el.className = "notice"; el.textContent = ""; return; }
+    el.className = "notice visible " + (kind || "");
+    el.textContent = msg;
+  }
+
+  async function apiGet(url) {
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  }
+
+  async function apiPost(url, body) {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+    return data;
+  }
+
+  async function pollJob(jobId, statusId, label, onDone) {
+    const t0 = Date.now();
+    while (true) {
+      await new Promise((r) => setTimeout(r, 850));
+      const job = await apiGet(`/api/job/${encodeURIComponent(jobId)}`);
+      const secs = ((job.elapsed_ms || (Date.now() - t0)) / 1000).toFixed(1);
+      if (job.status === "running") {
+        setStatus(statusId, "", `RUNNING // ${label} · ${secs}s`);
+        continue;
+      }
+      if (job.status === "error") {
+        setStatus(statusId, "error", `ERROR // ${label}: ${job.error || "failed"}`);
+        throw new Error(job.error || "job failed");
+      }
+      setStatus(statusId, "done", `DONE // ${label} 完成 (${secs}s)`);
+      if (onDone) await onDone(job.result);
+      return job.result;
+    }
+  }
+
+  function svgEl(tag, attrs = {}, text = null) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    if (text !== null) el.textContent = text;
+    return el;
+  }
+
+  function renderDotBars(containerId, items, unit, emptyMsg) {
+    const host = $(containerId);
+    host.replaceChildren();
+    if (!items || !items.length) {
+      host.innerHTML = `<div class="empty-well">${esc(emptyMsg || "暂无数据")}</div>`;
+      return;
+    }
+    const W = 560, rowH = 36, padT = 12;
+    const start = 156, end = 420;
+    const H = padT * 2 + items.length * rowH;
+    const maxV = Math.max(...items.map((item) => item.value), 1e-6);
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": items.map((item) => `${item.label} ${item.text || fmt(item.value, 1)}${unit}`).join("；") });
+
+    for (const fraction of [0.25, 0.5, 0.75, 1]) {
+      const x = start + (end - start) * fraction;
+      svg.append(svgEl("line", { x1: x, y1: padT, x2: x, y2: H - padT, class: "chart-grid", "stroke-dasharray": "2 4" }));
+    }
+    items.forEach((item, index) => {
+      const y = padT + rowH * (index + 0.5);
+      const width = item.value > 0 ? Math.max(3, (item.value / maxV) * (end - start)) : 0;
+      svg.append(
+        svgEl("text", { x: start - 12, y: y + 4, "text-anchor": "end", "font-size": 13, class: "chart-label" }, item.label),
+        svgEl("rect", { x: start, y: y - 6, width: end - start, height: 12, rx: 6, fill: "var(--rule)" }),
+        svgEl("rect", { x: start, y: y - 6, width, height: 12, rx: 6, fill: item.color || "var(--ink)" }),
+        svgEl("text", { x: W - 15, y: y + 4, "text-anchor": "end", "font-size": 12.5, "font-weight": 600, class: "chart-number" }, `${item.text || fmt(item.value, 1)}${unit}`)
+      );
+    });
+    host.append(svg);
+  }
+
+  function renderCacheStaircase(containerId, tipId, points, vramFloor, reportedL2Bytes, empiricalL2Bytes) {
+    const host = $(containerId);
+    const tip = $(tipId);
+    $("cache-desc").textContent = [
+      empiricalL2Bytes > 0 ? `实测 L2 ${mib(empiricalL2Bytes)}` : null,
+      reportedL2Bytes > 0 ? `标称 L2 ${mib(reportedL2Bytes)}` : null,
+    ].filter(Boolean).join(" · ");
+    host.replaceChildren();
+    tip.innerHTML = '<span>悬停或聚焦数据点查看实测带宽</span><span class="mono">GB/s</span>';
+    tip.hidden = !points || points.length < 2;
+    if (tip.hidden) {
+      host.innerHTML = '<div class="empty-well">暂无缓存阶梯数据</div>';
+      return;
+    }
+
+    const W = 690, H = 325;
+    const left = 56, right = W - 30, top = 57, bottom = H - 42;
+    const peakVal = Math.max(...points.map((point) => point.value));
+    const peakIndex = points.findIndex((point) => point.value === peakVal);
+    const stepTarget = Math.max(peakVal, vramFloor || 0, 1) * 1.1 / 4;
+    const magnitude = 10 ** Math.floor(Math.log10(stepTarget));
+    const step = Math.ceil(stepTarget / magnitude) * magnitude;
+    const slot = (right - left) / (points.length - 1);
+    const xs = points.map((_, index) => left + slot * index);
+    const yFor = (value) => bottom - (bottom - top) * value / (4 * step);
+    const ys = points.map((point) => yFor(point.value));
+
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "group", "aria-label": "L2 缓存到显存带宽阶梯" });
+    const defs = svgEl("defs");
+    const gradient = svgEl("linearGradient", { id: `${containerId}-area`, x1: "0%", y1: "0%", x2: "0%", y2: "100%" });
+    gradient.append(
+      svgEl("stop", { offset: "0%", "stop-color": "var(--signal)", "stop-opacity": 0.26 }),
+      svgEl("stop", { offset: "100%", "stop-color": "var(--signal)", "stop-opacity": 0.02 })
+    );
+    defs.append(gradient);
+    svg.append(defs);
+
+    for (let i = 0; i <= 4; i++) {
+      const y = yFor(i * step);
+      svg.append(
+        svgEl("line", { x1: left, y1: y, x2: right, y2: y, class: "chart-grid" }),
+        svgEl("text", { x: left - 9, y: y + 4, "text-anchor": "end", "font-size": 11, class: "chart-number cache-number" }, fmt(i * step, step < 1 ? 2 : 0))
+      );
+    }
+    const linePoints = xs.map((x, index) => `${x},${ys[index]}`).join(" ");
+    svg.append(svgEl("polygon", { points: `${left},${bottom} ${linePoints} ${right},${bottom}`, fill: `url(#${containerId}-area)` }));
+
+    if (vramFloor > 0) {
+      const y = yFor(vramFloor);
+      svg.append(
+        svgEl("line", { x1: left, y1: y, x2: right, y2: y, stroke: "var(--ink-3)", "stroke-dasharray": "5 5" }),
+        svgEl("line", { x1: left, y1: 30, x2: left + 19, y2: 30, stroke: "var(--ink-3)", "stroke-dasharray": "4 3" }),
+        svgEl("text", { x: left + 26, y: 34, "font-size": 11.5, class: "chart-number cache-wide" }, `VRAM FLOOR ${Math.round(vramFloor)} GB/s`),
+        svgEl("text", { x: left + 26, y: 36, class: "chart-number cache-compact" }, `VRAM ${Math.round(vramFloor)} GB/s`)
+      );
+    }
+
+    const powers = { K: 1, M: 2, G: 3 };
+    const sizes = points.map((point) => {
+      const match = /^(\d+(?:\.\d+)?)\s*([KMG])B$/i.exec(point.label);
+      return match ? Number(match[1]) * 1024 ** powers[match[2].toUpperCase()] : NaN;
+    });
+    const l2Bytes = empiricalL2Bytes || reportedL2Bytes;
+    const upper = sizes.findIndex((size) => size >= l2Bytes);
+    if (l2Bytes > 0 && upper >= 0 && l2Bytes >= sizes[0]) {
+      const lower = sizes[upper - 1];
+      const x = sizes[upper] === l2Bytes ? xs[upper]
+        : xs[upper - 1] + slot * Math.log(l2Bytes / lower) / Math.log(sizes[upper] / lower);
+      const pillX = Math.min(right - 208, Math.max(280, x - 104));
+      const label = `${empiricalL2Bytes > 0 ? "实测" : "标称"} L2 ${mib(l2Bytes)}`;
+      svg.append(
+        svgEl("line", { x1: x, y1: 43, x2: x, y2: bottom, stroke: "var(--signal)", "stroke-width": 1.3, "stroke-dasharray": "4 4" }),
+        svgEl("rect", { x: pillX, y: 16, width: 208, height: 27, rx: 13.5, fill: "#F4E3D9" }),
+        svgEl("text", { x: pillX + 104, y: 34, "text-anchor": "middle", "font-family": "var(--sans)", "font-size": 11.5, "font-weight": 650, fill: "var(--signal-ink)", class: "cache-wide" }, label),
+        svgEl("text", { x: pillX + 104, y: 36, "text-anchor": "middle", "font-family": "var(--sans)", "font-weight": 650, fill: "var(--signal-ink)", class: "cache-compact" }, label)
+      );
+    }
+
+    svg.append(svgEl("polyline", { points: linePoints, fill: "none", stroke: "var(--signal)", "stroke-width": 2.8, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+    const labelStride = Math.max(1, Math.ceil(36 / slot));
+    const compactStride = Math.ceil(105 / slot / labelStride) * labelStride;
+    points.forEach((point, index) => {
+      const x = xs[index], y = ys[index];
+      const isPeak = index === peakIndex;
+      const isLast = index === points.length - 1;
+      if (isLast || (index % labelStride === 0 && right - x >= 32)) {
+        const sparseTick = isLast || (index % compactStride === 0 && right - x >= 85);
+        svg.append(svgEl("text", { x, y: H - 12, "text-anchor": "middle", "font-size": 11, class: sparseTick ? "chart-number cache-number" : "chart-number cache-dense-tick" }, point.label));
+      }
+      if (isPeak || isLast) {
+        const leftOfPeak = isPeak && x - left >= 85;
+        svg.append(svgEl("text", {
+          x: isPeak ? x + (leftOfPeak ? -10 : 10) : x,
+          y: y - 11,
+          "text-anchor": isPeak && !leftOfPeak ? "start" : "end",
+          "font-family": "var(--mono)", "font-size": 11.5, "font-weight": 700,
+          fill: isPeak ? "var(--signal-ink)" : "var(--ink)",
+          stroke: "var(--inset)", "stroke-width": 3, "stroke-linejoin": "round", "paint-order": "stroke", class: "cache-number"
+        }, `${Math.round(point.value)} GB/s`));
+      }
+
+      const group = svgEl("g", { class: "cache-pair" });
+      const start = index === 0 ? left - 10 : x - slot / 2;
+      const end = isLast ? right + 10 : x + slot / 2;
+      const hit = svgEl("rect", {
+        x: start, y: top, width: end - start, height: bottom - top,
+        fill: "transparent", class: "cache-hit", tabindex: 0, role: "img",
+        "aria-label": `${point.label}，${fmt(point.value, 1)} GB/s`
+      });
+      const showReadout = () => {
+        tip.innerHTML = `<span>工作集大小 <b class="mono">${esc(point.label)}</b></span><span class="chart-readout">实测带宽 <b>${fmt(point.value, 1)} GB/s</b></span>`;
+      };
+      hit.addEventListener("mouseenter", showReadout);
+      hit.addEventListener("focus", showReadout);
+      hit.addEventListener("click", showReadout);
+      group.append(svgEl("circle", {
+        cx: x, cy: y, r: isPeak ? 4.8 : 3.4, class: "cache-dot",
+        fill: isPeak ? "var(--signal)" : "var(--ink)", stroke: "var(--inset)", "stroke-width": 1.5
+      }), hit);
+      svg.append(group);
+    });
+    host.append(svg);
+  }
+
+  function renderDumbbellChart(containerId, pairs) {
+    const host = $(containerId);
+    host.replaceChildren();
+    if (!pairs || !pairs.length) {
+      host.innerHTML = '<div class="empty-well">未加载 fusionrt 优化数据，请在顶部点击「重跑全套体检」</div>';
+      return;
+    }
+    const W = 1100, rowH = 34, padT = 37;
+    const left = 258, baseline = 757, end = 832;
+    const H = padT + pairs.length * rowH + 12;
+    const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "各算子优化前后耗时与加速倍率" });
+    svg.append(
+      svgEl("text", { x: left, y: 23, "font-size": 12, class: "chart-label" }, "0% 基线耗时"),
+      svgEl("text", { x: baseline, y: 23, "text-anchor": "middle", "font-size": 12, class: "chart-label" }, "100%"),
+      svgEl("text", { x: end + 16, y: 23, "font-size": 12, class: "chart-label" }, "优化后 / 基线（ms）"),
+      svgEl("text", { x: W - 18, y: 23, "text-anchor": "end", "font-size": 12, class: "chart-label" }, "加速比")
+    );
+
+    pairs.forEach((pair, index) => {
+      const y = padT + rowH * (index + 0.5);
+      const ratio = Math.min(1.15, pair.optMs / Math.max(pair.baseMs, 1e-9));
+      const x = left + Math.max(0, ratio) * (baseline - left);
+      const color = pair.speedup > 1 ? "var(--moss)" : pair.speedup < 1 ? "var(--crimson)" : "var(--ink-3)";
+      svg.append(
+        svgEl("rect", { x: 8, y: y - rowH / 2 + 2, width: W - 16, height: rowH - 4, rx: 6, fill: index % 2 === 0 ? "var(--paper-bright)" : "transparent" }),
+        svgEl("text", { x: left - 14, y: y + 4, "text-anchor": "end", "font-size": 12, class: "chart-number" }, pair.label),
+        svgEl("line", { x1: left, y1: y, x2: end, y2: y, stroke: "var(--rule)", "stroke-linecap": "round" }),
+        svgEl("line", { x1: x, y1: y, x2: baseline, y2: y, stroke: color, "stroke-width": 2.4, "stroke-linecap": "round" }),
+        svgEl("circle", { cx: baseline, cy: y, r: 5.5, fill: "var(--paper-bright)", stroke: "var(--ink-3)", "stroke-width": 1.6 }),
+        svgEl("circle", { cx: x, cy: y, r: 4.4, fill: color }),
+        svgEl("text", { x: end + 16, y: y + 4, "font-size": 12, class: "chart-number" }, `${fmt(pair.optMs, 3)} / ${fmt(pair.baseMs, 3)}`),
+        svgEl("text", { x: W - 18, y: y + 4, "text-anchor": "end", "font-family": "var(--mono)", "font-size": 13, "font-weight": 700, fill: color }, `${fmt(pair.speedup, 2)}×`)
+      );
+    });
+    host.append(svg);
+  }
+
+  function renderHeader(state) {
+    const hw = state.hardware || {};
+    const nvml = (state.inferpeak && state.inferpeak.report && state.inferpeak.report.hardware && state.inferpeak.report.hardware.nvml_telemetry) || hw.nvml_telemetry || {};
+    const devs = (state.inferpeak && state.inferpeak.report && state.inferpeak.report.hardware && state.inferpeak.report.hardware.devices) || hw.devices || [];
+    const gpu0 = devs.find((d) => d.backend === "cuda") || devs[0];
+    const drv = nvml.driver_version || (gpu0 && gpu0.driver_version) || "-";
+
+    const ticker = [`<span class="hw-device">${esc(gpu0 ? gpu0.name : "GPU")}</span>`, `<span>DRV <b>${esc(drv)}</b></span>`];
+    if (nvml.temp_c_start !== undefined) {
+      ticker.push(`<span>TEMP <b>${nvml.temp_c_start}°C</b></span>`, `<span>CLOCK <b>${nvml.sm_clock_mhz_start || "-"}MHz</b></span>`, `<span>PWR <b>${fmt(nvml.power_w_avg, 1)}W</b></span>`);
+    }
+    $("hw-ticker").innerHTML = ticker.join("");
+
+    const ipOk = state.inferpeak && state.inferpeak.valid;
+    const frOk = state.fusionrt && state.fusionrt.valid;
+    const stamps = [
+      `<span class="stamp ${ipOk ? "ok" : "warn"}">inferpeak ${ipOk ? "VALID" : "MISSING"}</span>`,
+      `<span class="stamp ${frOk ? "ok" : "warn"}">fusionrt ${frOk ? "VALID" : "MISSING"}</span>`,
+    ];
+    if (state.selftest) {
+      stamps.push(`<span class="stamp ${state.selftest.all_passed ? "ok" : "err"}">selftest ${state.selftest.passed}/${state.selftest.total}</span>`);
+    }
+    $("top-stamps").innerHTML = stamps.join("");
+    $("colophon-left").textContent = `DATA DIR: ${state.data_dir}`;
+  }
+
+  function renderTab1(state, profile, empiricalL2Bytes) {
+    const ipReport = state.inferpeak && state.inferpeak.report;
+    const devs = (ipReport && ipReport.hardware && ipReport.hardware.devices) || (state.hardware && state.hardware.devices) || [];
+    const bms = (ipReport && ipReport.benchmarks) || [];
+    const summary = ipReport && ipReport.summary;
+    const frBms = (state.fusionrt && state.fusionrt.report && state.fusionrt.report.benchmarks) || [];
+
+    const cudaDev = devs.find((d) => d.backend === "cuda");
+    const vk0Dev = devs.find((d) => d.backend === "vulkan" && d.index === 0);
+    const peakBenchmark = frBms.reduce((best, b) =>
+      b.metrics?.speedup_vs_baseline > (best?.metrics.speedup_vs_baseline ?? 0) ? b : best, null);
+    const maxPeakSpd = peakBenchmark?.metrics.speedup_vs_baseline;
+    const cachePeak = bms.filter((b) => b.suite === "cache" && b.id.startsWith("cuda0.cache.read."))
+      .reduce((m, b) => Math.max(m, (b.metrics && b.metrics.achieved_bandwidth_gbps) || 0), 0);
+    const cpuCores = state.hardware?.host?.cpu_cores ?? ipReport?.hardware?.host?.cpu_cores;
+    $("device-desc").textContent = `GPU 与${cpuCores ? ` ${cpuCores} 线程 CPU` : "多核 CPU"} 的实测带宽`;
+
+    $("hero-figures").innerHTML = [
+      {
+        label: "CUDA 显存带宽",
+        num: cudaDev && cudaDev.peak_bandwidth_gbps ? fmt(cudaDev.peak_bandwidth_gbps, 1) : "-",
+        unit: "GB/s",
+        sub: vk0Dev?.peak_bandwidth_gbps ? `Vulkan:0 实测 ${fmt(vk0Dev.peak_bandwidth_gbps, 1)} GB/s` : "显存读取"
+      },
+      {
+        label: "FP16 Tensor Core 峰值",
+        num: fmt(profile ? profile.measured_fp16_tc_tflops : cudaDev?.peak_tflops_fp16 || null),
+        unit: "TFLOP/s",
+        sub: `L2 Read 峰值 ${cachePeak ? Math.round(cachePeak) + " GB/s" : "-"}`
+      },
+      {
+        label: "融合最高加速比",
+        tone: maxPeakSpd > 1 ? "gain" : "",
+        num: maxPeakSpd ? fmt(maxPeakSpd, 2) : "-",
+        unit: "×",
+        sub: peakBenchmark?.id || peakBenchmark?.name || "暂无基准"
+      },
+      {
+        label: "基准通过数",
+        num: summary ? `${summary.passed}/${summary.total_cases}` : "-",
+        status: summary?.overall_status.toUpperCase(),
+        sub: state.selftest ? `排雷自检 ${state.selftest.passed}/${state.selftest.total} 命中` : [...new Set(devs.map((d) => d.backend.toUpperCase()))].join(" / ")
+      }
+    ].map((f) => `
+      <div class="fig">
+        <div class="fig-label">${f.label}</div>
+        <div class="fig-num ${f.tone || ""}">${f.num}${f.status ? `<span class="stamp ${f.status === "PASS" ? "ok" : "err"}">${esc(f.status)}</span>` : f.unit ? `<span class="unit">${f.unit}</span>` : ""}</div>
+        <div class="fig-sub">${esc(f.sub)}</div>
+      </div>
+    `).join("");
+
+    const maxBw = Math.max(...devs.map((d) => d.peak_bandwidth_gbps || 0), 1);
+    $("dev-tbody").innerHTML = devs.map((d) => {
+      const bw = d.peak_bandwidth_gbps || 0;
+      const pct = Math.min(100, Math.round((bw / maxBw) * 100));
+      const cls = d.backend === "cuda" ? "cuda" : (d.backend === "vulkan" ? "vk" : "");
+      return `
+        <tr>
+          <td>
+            <div class="device-name">${esc(d.name)}</div>
+            <div class="mono meta">${esc(d.backend)}:${d.index} · ${esc(d.runtime_version || d.driver_version || "-")}</div>
+            <div class="bw-track"><div class="bw-fill ${cls}" style="width:${pct}%;"></div></div>
+          </td>
+          <td class="num mono"><b>${bw ? fmt(bw, 1) : "-"}</b><div style="font-size:10.5px;color:var(--ink-3);">GB/s</div></td>
+          <td class="num mono">${d.peak_tflops_fp16 ? fmt(d.peak_tflops_fp16, 2) : "-"}</td>
+          <td class="num mono">${d.l2_cache_bytes ? fmt(d.l2_cache_bytes / (1024 * 1024), 0) + " MB" : "-"}</td>
+        </tr>
+      `;
+    }).join("");
+
+    const cachePts = bms
+      .filter((b) => b.suite === "cache" && b.id.startsWith("cuda0.cache.read."))
+      .map((b) => ({
+        label: b.id.replace("cuda0.cache.read.", ""),
+        value: (b.metrics && b.metrics.achieved_bandwidth_gbps) || 0,
+      }));
+    renderCacheStaircase("svg-cache", "tip-cache", cachePts, cudaDev?.peak_bandwidth_gbps,
+      profile?.reported_l2_bytes || cudaDev?.l2_cache_bytes, empiricalL2Bytes);
+
+    const bmMap = Object.fromEntries(bms.map((b) => [b.id, b]));
+    const gemm = [
+      ["cuda0.gemm.int8.512x4096x4096", "CUDA INT8 TC", "var(--signal)"],
+      ["cuda0.gemm.bf16.512x4096x4096", "CUDA BF16 TC", "var(--ink)"],
+      ["cuda0.gemm.fp16.512x4096x4096", "CUDA FP16 TC", "var(--ink)"],
+      ["cuda0.gemm.fp32.512x4096x4096", "CUDA FP32", "var(--ink-3)"],
+    ].filter(([id]) => bmMap[id]);
+    const gemmSize = gemm[0]?.[0].split(".").at(-1).replaceAll("x", "×");
+    $("gemm-title").textContent = `矩阵乘算力对比 (GEMM${gemmSize ? ` ${gemmSize}` : ""})`;
+    renderDotBars("svg-gemm", gemm.map(([id, label, color]) => ({
+      label, value: bmMap[id].metrics.achieved_tflops || 0, color
+    })), " TFLOP/s", "暂无 GEMM 数据");
+
+    const gemv = [
+      ["cuda0.gemv.fp16.m1.4096x4096", "CUDA FP16", "var(--signal)"],
+      ["cuda0.gemv.q8_0.m1.4096x4096", "CUDA Q8_0", "var(--signal)"],
+      ["cuda0.gemv.q4_0.m1.4096x4096", "CUDA Q4_0", "var(--signal)"],
+      ["vk0.gemv.fp16.m1.4096x4096", "Vulkan FP16", "var(--ink)"],
+      ["vk0.gemv.q4_0.m1.4096x4096", "Vulkan Q4_0", "var(--ink)"],
+      ["cpu0.gemv.q4_0.m1.4096x4096", "CPU Q4_0", "var(--ink-3)"],
+    ].filter(([id]) => bmMap[id]);
+    const gemvSize = gemv[0]?.[0].split(".").at(-1).replaceAll("x", "×");
+    $("gemv-title").textContent = `单字解码等效带宽 (GEMV${gemvSize ? ` ${gemvSize}` : ""})`;
+    renderDotBars("svg-gemv", gemv.map(([id, label, color]) => ({
+      label, value: bmMap[id].metrics.achieved_bandwidth_gbps || 0, color
+    })), " GB/s", "暂无 GEMV 数据");
+  }
+
+  function renderTab2Meta(state) {
+    const cudaDev = state.hardware?.devices?.find((d) => d.backend === "cuda")
+      ?? state.inferpeak?.report?.hardware?.devices?.find((d) => d.backend === "cuda");
+    $("chat-backend").querySelector('option[value="cuda"]').textContent = cudaDev?.name ? `CUDA (${cudaDev.name})` : "CUDA";
+    const sel = $("chat-model");
+    const prev = sel.value;
+    const models = state.models || [];
+    sel.innerHTML = models.length
+      ? models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)} (${m.size_mb} MB)</option>`).join("")
+      : `<option value="">未发现模型</option>`;
+    if (prev && models.some((m) => m.path === prev)) sel.value = prev;
+
+    const t = state.tools || {};
+    const pill = $("tools-status-pill");
+    const okBoth = Boolean(t.fusionrt && t.llama_completion);
+    pill.className = "stamp " + (t.fusionrt ? (okBoth ? "ok" : "sig") : "err");
+    pill.textContent = t.fusionrt
+      ? (okBoth ? "ENGINE: FUSIONRT + LLAMA.CPP" : "ENGINE: FUSIONRT ONLY")
+      : "FUSIONRT NOT FOUND";
+
+    if (state.last_race) renderRaceResult(state.last_race);
+  }
+
+  function renderRaceResult(race) {
+    $("race-empty").style.display = "none";
+    $("race-content").style.display = "block";
+    const protocol = race.reps ? `pp${race.prompt_toks} / tg${race.decode_toks} · ${race.reps} 次热身后测量` : `${race.prompt_toks} prompt tok`;
+    $("race-meta").textContent = `${race.model} · ${protocol} · ${race.generated_at}`;
+    const runs = race.runs || [];
+    const colOf = (e) => e.includes("llama") ? "var(--moss)" : (e.includes("Graph") ? "var(--signal)" : (e.includes("Unfused") ? "var(--ink-3)" : "var(--ink)"));
+    const labelOf = (r) => r.engine.replace("fusionrt ", "").replace("llama.cpp ", "llama ") + (r.reference ? " · 参考" : "");
+
+    renderDotBars("svg-race-decode", runs.map((r) => ({
+      label: labelOf(r),
+      value: r.decode_tok_per_s || 0,
+      color: colOf(r.engine),
+    })), " tok/s");
+
+    renderDotBars("svg-race-prefill", runs.map((r) => ({
+      label: labelOf(r),
+      value: r.prefill_tok_per_s || 0,
+      color: colOf(r.engine),
+    })), " tok/s");
+
+    $("race-tbody").innerHTML = runs.map((r) => `
+      <tr>
+        <td class="mono">${esc(r.engine)}${r.reference ? ` <span class="meta">单次参考${r.prompt_toks == null ? "" : ` · ${esc(r.prompt_toks)} prompt tok`}</span>` : ""}</td>
+        <td class="num mono"><b>${fmt(r.decode_tok_per_s, 1)}</b></td>
+        <td class="num mono">${fmt(r.prefill_tok_per_s, 1)}</td>
+        <td class="num mono">${r.prefill_ms !== null && r.prefill_ms !== undefined ? fmt(r.prefill_ms, 2) + " ms" : "-"}</td>
+        <td class="num mono">${r.decode_ms !== null && r.decode_ms !== undefined ? fmt(r.decode_ms, 2) + " ms" : "-"}</td>
+      </tr>
+    `).join("");
+  }
+
+  function renderTab3(state) {
+    const fr = state.fusionrt || {};
+    const report = fr.report;
+    const bms = (report && report.benchmarks) || [];
+    const bmById = Object.fromEntries(bms.map((b) => [b.id, b]));
+    $("fusionrt-ledger-title").textContent = `${bms.length} 项融合微基准台账`;
+    $("fusionrt-all").textContent = `全部 ${bms.length}`;
+
+    if (report && report.summary) {
+      $("fusionrt-meta-line").textContent = `${report.generated_at} · 同卡实测基线与优化对照`;
+      $("fusionrt-summary-tag").textContent = `${report.summary.passed}/${report.summary.total_cases} ${report.summary.overall_status.toUpperCase()}`;
+    }
+
+    const pairs = bms
+      .filter((b) => b.metrics && b.metrics.speedup_vs_baseline && bmById[b.metrics.baseline_id])
+      .map((b) => {
+        const base = bmById[b.metrics.baseline_id];
+        return {
+          label: b.id.replace("cuda_block_", "block.").replace("cuda_", "").replace("vulkan_", "vk."),
+          optMs: (b.timing && b.timing.median) || 0,
+          baseMs: (base.timing && base.timing.median) || 0,
+          speedup: b.metrics.speedup_vs_baseline,
+        };
+      })
+      .sort((a, b) => b.speedup - a.speedup);
+    renderDumbbellChart("svg-dumbbell", pairs);
+
+    const rows = ACTIVE_SUITE === "all" ? bms : bms.filter((b) => b.suite === ACTIVE_SUITE);
+    const grp = { fusions: "FUSION", blocks: "BLOCK", vulkan: "VULKAN" };
+    $("fusionrt-tbody").innerHTML = rows.map((b) => {
+      const m = b.metrics || {};
+      const t = b.timing || {};
+      const bw = m.achieved_bandwidth_gbps ? `${fmt(m.achieved_bandwidth_gbps, 1)} GB/s` : "-";
+      const ceil = m.theoretical_ceiling_pct ? ` (${fmt(m.theoretical_ceiling_pct, 1)}%)` : "";
+      const spd = m.speedup_vs_baseline
+        ? `<span class="stamp ${m.speedup_vs_baseline > 1 ? "ok" : m.speedup_vs_baseline < 1 ? "err" : ""}">${fmt(m.speedup_vs_baseline, 2)}×</span>`
+        : "-";
+      return `
+        <tr>
+          <td class="mono nowrap">${grp[b.suite] || esc(b.suite)}</td>
+          <td class="mono">${esc(b.id)}</td>
+          <td class="num mono nowrap">${fmt(t.median, 4)} ${esc(t.unit || "ms")}</td>
+          <td class="num mono nowrap">${bw}${ceil}</td>
+          <td class="mono" style="color:var(--ink-3);">${esc(m.baseline_id || "-")}</td>
+          <td class="num nowrap">${spd}</td>
+        </tr>
+      `;
+    }).join("") || `<tr><td colspan="6" style="text-align:center;color:var(--ink-3);">暂无融合基准数据</td></tr>`;
+
+    if (state.selftest) renderSelftest(state.selftest);
+  }
+
+  function formatDetails(details) {
+    if (details === null || details === undefined) return "";
+    if (typeof details !== "object") return String(details);
+    return Object.entries(details).map(([k, v]) => {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        return `${k}: {${Object.entries(v).map(([ik, iv]) => `${ik}=${iv}`).join(", ")}}`;
+      }
+      return `${k}=${Array.isArray(v) ? JSON.stringify(v) : v}`;
+    }).join(" · ");
+  }
+
+  function renderSelftest(st) {
+    $("selftest-title").textContent = `${st.total} 项算子故障注入自检`;
+    $("selftest-empty").style.display = "none";
+    $("selftest-table-wrap").style.display = "block";
+    const faultCn = {
+      "out_of_bounds_write": "越界显存写",
+      "f16_accumulation_overflow": "FP16 累加溢出",
+      "missing_sync": "缺失流同步",
+      "stride_omission": "Stride 跨距错位",
+      "shared_mem_race": "Shared Memory 竞态",
+      "graph_capture_alloc": "Graph 捕获期非法分配",
+      "graph_capture_sync": "Graph 同步异常",
+      "auto_shrink": "最小复现自动裁剪",
+      "vulkan_oob_write": "Vulkan 越界写",
+      "vulkan_integration": "Vulkan 计时/精度核对",
+    };
+    $("selftest-tbody").innerHTML = (st.results || []).map((r) => `
+      <tr>
+        <td class="mono">${esc(r.id)}</td>
+        <td>${esc(faultCn[r.fault_class] || r.fault_class)} <span class="mono" style="color:var(--ink-3);font-size:11px;">(${esc(r.fault_class)})</span></td>
+        <td class="mono nowrap">${esc(r.backend)}</td>
+        <td class="nowrap"><span class="stamp ${r.passed ? "ok" : "err"}">${r.passed ? "PASS" : "FAIL"}</span></td>
+        <td class="mono details-col" style="font-size:11.5px;color:var(--ink-2);">${esc(formatDetails(r.details))}</td>
+      </tr>
+    `).join("");
+  }
+
+  async function refreshState() {
+    const [state, rawProfile] = await Promise.all([apiGet("/api/state"), optionalReport("/api/profile")]);
+    const profile = rawProfile ? { ...rawProfile, ...rawProfile.roofline, ...rawProfile.calibration } : null;
+    const empiricalL2Bytes = profile?.empirical_l2_bytes ?? profile?.empirical_l2_cliff_bytes ?? profile?.l2_cliff_bytes
+      ?? (profile?.empirical_l2_cliff_mib ?? profile?.l2_cliff_mib ?? 0) * 1024 ** 2;
+    APP_STATE = state;
+    renderHeader(state);
+    renderTab1(state, profile, empiricalL2Bytes);
+    renderProfile(profile, empiricalL2Bytes);
+    renderTab2Meta(state);
+    renderTab3(state);
+    renderRoofline(await optionalReport("/api/roofline"));
+  }
+
+  async function optionalReport(url) {
+    const response = await fetch(url, { cache: "no-store" });
+    return response.ok ? await response.json() : null;
+  }
+
+  function renderProfile(p, empiricalL2Bytes) {
+    $("device-profile").hidden = !p;
+    if (!p) return;
+    const geometry = p.optimal_gemv_geometry ?? p.gemv_optimal_geometry;
+    const fields = [
+      ["实测 L2 边界", empiricalL2Bytes > 0 ? mib(empiricalL2Bytes) : null],
+      ["FP16 Tensor Core 峰值", p.measured_fp16_tc_tflops == null ? null : `${fmt(p.measured_fp16_tc_tflops)} TFLOP/s`],
+      ["INT8 Tensor Core 峰值", p.measured_int8_tc_tflops == null ? null : `${fmt(p.measured_int8_tc_tflops)} TOP/s`],
+      ["MMQ 切换点 M", p.mmq_crossover_m],
+      ["最快 GEMV 配置", geometry && typeof geometry === "object" ? formatDetails(geometry) : geometry],
+    ];
+    $("profile-metrics").innerHTML = fields.map(([label, value]) =>
+      `<div><dt class="field-lbl">${label}</dt><dd class="mono">${esc(value ?? "—")}</dd></div>`
+    ).join("");
+  }
+
+  function renderRoofline(result) {
+    $("roofline-panel").hidden = !result;
+    if (!result) return;
+    $("roofline-context").textContent = [result.model, result.mode, `${fmt(result.total_ms, 2)} ms`].filter(Boolean).join(" · ");
+    const estimate = $("roofline-estimate");
+    estimate.textContent = result.ops[0]?.estimate_note ?? "";
+    estimate.hidden = !estimate.textContent;
+    const limits = { launch: ["启动", ""], bandwidth: ["带宽", ""], compute: ["计算", "sig"] };
+    const tiers = { l2_candidate: ["L2 候选", "sig"], hbm: ["HBM 主导", ""] };
+    const percent = (n) => n == null ? "—" : `${fmt(n)}%`;
+    $("roofline-tbody").innerHTML = result.ops.map((op) => {
+      const [limit, tone] = limits[op.bottleneck] ?? ["—", ""];
+      const [tier, tierTone] = tiers[op.memory_tier] ?? ["—", ""];
+      const ceiling = Math.max(0, Math.min(100, Number(op.ceiling_pct)));
+      return `
+        <tr>
+          <td class="mono">${esc(op.name)}</td>
+          <td><span class="stamp ${tone}">${limit}</span></td>
+          <td class="nowrap"><span class="stamp ${tierTone}">${tier}</span></td>
+          <td class="num mono nowrap">${fmt(op.total_ms, 3)} ms</td>
+          <td class="num mono">${percent(op.time_share_pct)}</td>
+          <td class="num mono nowrap">${fmt(op.avg_us, 2)} µs</td>
+          <td class="num mono">${fmt(op.achieved_gbps, 2)}</td>
+          <td class="num mono nowrap">HBM ${percent(op.hbm_bandwidth_pct)}${op.l2_bandwidth_pct == null ? "" : `<br>L2 ${percent(op.l2_bandwidth_pct)}`}</td>
+          <td class="num mono">${fmt(op.achieved_tflops, 3)}</td>
+          <td class="num mono">${fmt(op.arithmetic_intensity, 2)}</td>
+          <td class="num mono"><span class="utilization">
+            ${percent(op.ceiling_pct)}${op.ceiling_pct == null ? "" : `<span class="util-track" aria-hidden="true"><span class="util-fill" style="width:${ceiling}%"></span></span>`}
+          </span></td>
+          <td class="num mono">${percent(op.projected_e2e_gain_pct)}</td>
+        </tr>
+      `;
+    }).join("") || '<tr><td colspan="12">暂无算子记录</td></tr>';
+  }
+
+  async function refreshHistory(newTarget) {
+    const { snapshots } = await apiGet("/api/history");
+    const enough = snapshots.length >= 2;
+    $("history-empty").hidden = enough;
+    $("history-compare").hidden = !enough;
+    if (!enough) {
+      $("history-empty").textContent = snapshots.length
+        ? `已有快照「${snapshots[0].label}」。再保存一份即可比较。`
+        : "保存两份快照后即可比较性能变化。";
+      return;
+    }
+    const base = $("snapshot-base");
+    const target = $("snapshot-target");
+    const baseId = newTarget ? target.value : base.value;
+    const targetId = newTarget ?? target.value;
+    [base, target].forEach((select) => {
+      select.replaceChildren(...snapshots.map((snapshot) =>
+        new Option(`${snapshot.label} · ${new Date(snapshot.timestamp).toLocaleString()}`, snapshot.id)
+      ));
+    });
+    target.value = snapshots.some((s) => s.id === targetId) ? targetId : snapshots[0].id;
+    base.value = snapshots.some((s) => s.id === baseId && s.id !== target.value)
+      ? baseId : snapshots.find((s) => s.id !== target.value).id;
+    await refreshHistoryDiff();
+  }
+
+  async function refreshHistoryDiff() {
+    const request = ++historyDiffRequest;
+    const query = new URLSearchParams({ base: $("snapshot-base").value, target: $("snapshot-target").value });
+    const body = $("history-tbody");
+    body.innerHTML = '<tr><td colspan="5">正在比较…</td></tr>';
+    try {
+      const { deltas } = await apiGet(`/api/history/diff?${query}`);
+      if (request !== historyDiffRequest) return;
+      const status = {
+        improved: ["改善", "ok"], regression: ["回退", "err"], unchanged: ["持平", ""],
+        added: ["新增", ""], removed: ["缺失", ""], incomparable: ["条件不同", "warn"],
+      };
+      const value = (n, unit) => n == null ? "—" : `${esc(Number(n.toPrecision(5)))} ${esc(unit)}`;
+      body.innerHTML = deltas.map((row) => {
+        const [label, style] = status[row.status];
+        const delta = row.delta_pct == null ? "—" : `${row.delta_pct > 0 ? "+" : ""}${fmt(row.delta_pct, 2)}%`;
+        return `<tr><td class="mono">${esc(row.metric)}</td>
+          <td class="num mono nowrap">${value(row.base, row.unit)}</td>
+          <td class="num mono nowrap">${value(row.target, row.unit)}</td>
+          <td class="num"><span class="stamp ${style}">${delta}</span></td><td>${label}</td></tr>`;
+      }).join("") || '<tr><td colspan="5">这两份快照没有记录指标</td></tr>';
+    } catch (e) {
+      if (request === historyDiffRequest) body.innerHTML = `<tr><td colspan="5">比较失败 (${esc(e.message)})</td></tr>`;
+    }
+  }
+
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".nav-btn").forEach((b) => { b.classList.remove("active"); b.setAttribute("aria-selected", "false"); });
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
+      $(btn.dataset.tab).classList.add("active");
+      if (btn.dataset.tab === "tab-history") {
+        refreshHistory().catch((e) => setStatus("history-status", "error", e.message));
+      }
+    });
+  });
+
+  ["snapshot-base", "snapshot-target"].forEach((id) => $(id).addEventListener("change", refreshHistoryDiff));
+  $("history-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = $("btn-save-snapshot");
+    const input = $("snapshot-label");
+    button.disabled = true;
+    try {
+      const snapshot = await apiPost("/api/history/save", { label: input.value });
+      input.value = "";
+      setStatus("history-status", "", `已保存「${snapshot.label}」`);
+      await refreshHistory(snapshot.id);
+    } catch (e) {
+      setStatus("history-status", "error", e.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
+  document.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      ACTIVE_SUITE = btn.dataset.suite;
+      if (APP_STATE) renderTab3(APP_STATE);
+    });
+  });
+
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => { $("chat-prompt").value = btn.dataset.prompt; });
+  });
+
+  $("btn-run-suite").addEventListener("click", async () => {
+    const btn = $("btn-run-suite");
+    btn.disabled = true;
+    setStatus("suite-status", "", "RUNNING // 全套体检流水线启动中...");
+    try {
+      const { job_id } = await apiPost("/api/run-suite", { quick: true, include_selftest: true });
+      await pollJob(job_id, "suite-status", "全套体检跑分", async () => { await refreshState(); });
+    } catch (e) {
+      setStatus("suite-status", "error", `ERROR // ${e.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("btn-run-selftest").addEventListener("click", async () => {
+    const btn = $("btn-run-selftest");
+    btn.disabled = true;
+    setStatus("selftest-status", "", "RUNNING // 正在注入算子故障...");
+    try {
+      const { job_id } = await apiPost("/api/run-selftest", {});
+      await pollJob(job_id, "selftest-status", "排雷自检", async (res) => {
+        renderSelftest(res);
+        await refreshState();
+      });
+    } catch (e) {
+      setStatus("selftest-status", "error", `ERROR // ${e.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("btn-chat-run").addEventListener("click", async () => {
+    const btn = $("btn-chat-run");
+    const prompt = $("chat-prompt").value.trim();
+    const model_path = $("chat-model").value;
+    if (!prompt) { setStatus("chat-status", "error", "提示词不能为空"); return; }
+    if (!model_path) { setStatus("chat-status", "error", "未找到可用 GGUF 模型"); return; }
+
+    btn.disabled = true;
+    setStatus("chat-status", "", "RUNNING // 正在加载模型并生成...");
+    $("chat-running-hint").textContent = "EXECUTING ON GPU...";
+    try {
+      const data = await apiPost("/api/chat-compare", {
+        prompt,
+        model_path,
+        backend: $("chat-backend").value,
+        steps: Number($("chat-steps").value || 64),
+        graph: $("chat-graph").checked,
+        chatml: $("chat-chatml").checked,
+        ignore_eos: $("chat-ignore-eos").checked,
+        run_llama: $("chat-llama").checked,
+      });
+      setStatus("chat-status", "", "");
+      $("chat-idle").style.display = "none";
+      $("chat-results").style.display = "block";
+
+      const fr = data.fusionrt;
+      const m = fr.metrics || {};
+      $("fr-badge").textContent = `${fr.backend.toUpperCase()} · ${fmt(fr.wall_ms, 0)} ms`;
+      $("fr-metrics").innerHTML = [
+        `<span>Decode <b class="hi">${fmt(m["decode_tok/s"], 1)} tok/s</b></span>`,
+        `<span>Prefill <b>${fmt(m["prefill_tok/s"], 1)} tok/s</b></span>`,
+        `<span>Prompt <b>${m.prompt_toks ?? "-"}</b></span>`,
+        `<span>Gen <b>${m.gen_toks ?? "-"}</b></span>`,
+      ].join("");
+      $("fr-output").textContent = fr.output_text || "(empty)";
+      $("fr-token-ids").textContent = (fr.output_ids && fr.output_ids.length)
+        ? `TOKEN_IDS[${fr.output_ids.length}]: ${fr.output_ids.join(" ")}`
+        : "";
+
+      if (data.llama) {
+        $("llama-card").hidden = false;
+        $("llama-badge").textContent = `CUDA · ${fmt(data.llama.wall_ms, 0)} ms`;
+        const lm = data.llama.metrics || {};
+        $("llama-metrics").innerHTML = [
+          `<span>Decode <b class="hi">${fmt(lm["decode_tok/s"], 1)} tok/s</b></span>`,
+          `<span>Prefill <b>${fmt(lm["prefill_tok/s"], 1)} tok/s</b></span>`,
+        ].join("");
+        $("llama-output").textContent = data.llama.output_text || "(empty)";
+      } else {
+        $("llama-card").hidden = true;
+      }
+
+      if (data.parity) {
+        const p = data.parity;
+        $("parity-banner").innerHTML = p.exact_match
+          ? `<span class="stamp ok">PARITY // 100% EXACT MATCH (${p.fusionrt_chars} chars)</span>`
+          : `<span class="stamp warn">PARITY // SHARED PREFIX ${p.shared_prefix_chars} CHARS (fusionrt ${p.fusionrt_chars} vs llama.cpp ${p.llama_chars})</span>`;
+      } else {
+        $("parity-banner").innerHTML = "";
+      }
+    } catch (e) {
+      setStatus("chat-status", "error", `ERROR // ${e.message}`);
+    } finally {
+      btn.disabled = false;
+      $("chat-running-hint").textContent = "IDLE";
+    }
+  });
+
+  $("btn-speed-race").addEventListener("click", async () => {
+    const btn = $("btn-speed-race");
+    const model_path = $("chat-model").value;
+    if (!model_path) { setStatus("race-status", "error", "未找到可用模型"); return; }
+    btn.disabled = true;
+    setStatus("race-status", "", "RUNNING // 引擎依次跑分中...");
+    try {
+      const { job_id } = await apiPost("/api/speed-race", { model_path });
+      await pollJob(job_id, "race-status", "引擎速度赛跑", async (res) => {
+        renderRaceResult(res);
+        await refreshState();
+      });
+    } catch (e) {
+      setStatus("race-status", "error", `ERROR // ${e.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  refreshState().catch((err) => {
+    setStatus("suite-status", "error", `ERROR // ${err.message}`);
+  });
+})();
+</script>
+</body>
+</html>

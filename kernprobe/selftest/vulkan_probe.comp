@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf {
+    float data_in[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutBuf {
+    float data_out[];
+};
+
+layout(push_constant) uniform Push {
+    uint count;
+    float scale;
+    float bias;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < pc.count) {
+        data_out[idx] = data_in[idx] * pc.scale + pc.bias;
+    }
+}
