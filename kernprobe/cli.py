@@ -26,9 +26,21 @@ from kernprobe.auditor import (
     shrink_failing_inputs,
 )
 from kernprobe.compare import compare_reports, format_compare_markdown
-from kernprobe.engine_audit import ENGINE_DIFF_MODES, format_engine_diff_markdown, run_engine_diff
+from kernprobe.engine_audit import (
+    AUDIT_KV_TYPES,
+    ENGINE_DIFF_MODES,
+    format_engine_diff_markdown,
+    format_longctx_audit_markdown,
+    run_engine_diff,
+    run_longctx_audit,
+)
 from kernprobe.mcp import run_mcp_stdio
-from kernprobe.roofline import attribute_ops_roofline, format_roofline_markdown
+from kernprobe.roofline import (
+    attribute_ops_roofline,
+    diff_ops_roofline,
+    format_roofline_diff_markdown,
+    format_roofline_markdown,
+)
 from kernprobe.runners import load_callable
 from kernprobe.schema import SCHEMA_PATH, read_json_object, utc_now_iso, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
@@ -363,6 +375,7 @@ def _cmd_engine_diff(args: argparse.Namespace) -> int:
         result = run_engine_diff(
             mode=args.mode, fusionrt=args.fusionrt, llama=args.llama, model=args.model, prompt=args.prompt,
             steps=args.steps, trace_a=args.trace_a, trace_b=args.trace_b,
+            kv_type=args.kv_type, max_seq=args.max_seq, profile=args.profile, fa=args.fa,
         )
         _write_workbench_report(result, format_engine_diff_markdown(result), args)
         deltas = [result.get(key) for key in ("prefill_delta_pct", "decode_delta_pct")]
@@ -384,6 +397,32 @@ def _cmd_roofline(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _cmd_roofline_diff(args: argparse.Namespace) -> int:
+    try:
+        result = diff_ops_roofline(
+            read_json_object(args.profile), read_json_object(args.base), read_json_object(args.target),
+        )
+        _write_workbench_report(result, format_roofline_diff_markdown(result), args)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _cmd_longctx_audit(args: argparse.Namespace) -> int:
+    try:
+        result = run_longctx_audit(
+            fusionrt=args.fusionrt, model=args.model, lengths=tuple(map(int, args.lengths.split(","))),
+            kv_types=tuple(dtype.strip() for dtype in args.kv_types.split(",")),
+            max_seq=args.max_seq, profile=args.profile, seed=args.seed, passkey=args.passkey, steps=args.steps,
+        )
+        _write_workbench_report(result, format_longctx_audit_markdown(result), args)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return int(not result["passed"])
 
 
 def _resolve_companion_exe(explicit: str | None, repo_rel: str, bin_name: str) -> Path | None:
@@ -530,6 +569,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_engine.add_argument("--model", help="Path to the GGUF model")
     p_engine.add_argument("--prompt")
     p_engine.add_argument("--steps", type=int, default=16)
+    p_engine.add_argument("--kv-type", choices=AUDIT_KV_TYPES)
+    p_engine.add_argument("--max-seq", type=int, help="Context capacity in tokens for both engines")
+    p_engine.add_argument("--profile", help="Hardware profile JSON for fusionrt")
+    p_engine.add_argument("--fa", action="store_true", help="Enable flash attention in llama.cpp (also enabled for Q8_0 KV)")
     p_engine.add_argument("--trace-a", help="Reference layer trace JSON")
     p_engine.add_argument("--trace-b", help="Candidate layer trace JSON")
     p_engine.add_argument("--out", help="Write the JSON summary to this path")
@@ -544,6 +587,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_roofline.add_argument("--out", help="Write the JSON summary to this path")
     p_roofline.add_argument("--md", help="Write the Markdown report to this path")
     p_roofline.set_defaults(func=_cmd_roofline)
+
+    p_diff = sub.add_parser("roofline-diff", help="Compare per-op Roofline measurements across two traces")
+    p_diff.add_argument("--profile", required=True, help="inferpeak device profile or benchmark report JSON")
+    p_diff.add_argument("--base", required=True, help="Reference fusionrt per-op trace JSON")
+    p_diff.add_argument("--target", required=True, help="Candidate fusionrt per-op trace JSON")
+    p_diff.add_argument("--out", help="Write the JSON summary to this path")
+    p_diff.add_argument("--md", help="Write the Markdown report to this path")
+    p_diff.set_defaults(func=_cmd_roofline_diff)
+
+    p_longctx = sub.add_parser("longctx-audit", help="Audit midpoint passkey recovery across prompt lengths and KV types")
+    p_longctx.add_argument("--fusionrt", required=True, help="Path to the fusionrt executable")
+    p_longctx.add_argument("--model", required=True, help="Path to the GGUF model")
+    p_longctx.add_argument("--lengths", default="8192,32768", help="Comma-separated approximate prompt token counts")
+    p_longctx.add_argument("--kv-types", default=",".join(AUDIT_KV_TYPES), help="Comma-separated KV types (f16, q8_0)")
+    p_longctx.add_argument("--max-seq", type=int, help="Context capacity in tokens (defaults to largest length plus headroom)")
+    p_longctx.add_argument("--profile", help="Hardware profile JSON for fusionrt")
+    p_longctx.add_argument("--seed", type=int, default=42)
+    p_longctx.add_argument("--passkey", help="Expected answer (defaults to a six-digit passkey derived from seed)")
+    p_longctx.add_argument("--steps", type=int, default=16, help="Maximum generated tokens per prompt")
+    p_longctx.add_argument("--out", help="Write the JSON summary to this path")
+    p_longctx.add_argument("--md", help="Write the Markdown report to this path")
+    p_longctx.set_defaults(func=_cmd_longctx_audit)
 
     p_suite = sub.add_parser("suite", help="Run kernprobe + inferpeak + fusionrt unified pipeline and validate reports")
     p_suite.add_argument("--out-dir", default="./suite_out", help="Output directory for validated reports")

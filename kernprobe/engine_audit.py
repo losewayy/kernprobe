@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
+import json
 import math
 import os
+import random
 import re
 import shutil
+import socket
 import struct
 import subprocess
+import tempfile
+import time
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any
@@ -15,7 +21,12 @@ from typing import Any
 from kernprobe.schema import read_json_object
 
 ENGINE_DIFF_MODES = ("vs-llama", "fused-vs-unfused", "trace-diff")
+AUDIT_KV_TYPES = ("f16", "q8_0")
 _FUSIONRT_KV = re.compile(r'([a-zA-Z0-9_:/]+)=("[^"]*"|\S+)')
+_SERVER_PREFILL = re.compile(
+    r"^prompt_tokens=(\d+) prefilled_tokens=(\d+) cached_tokens=\d+ prefill_ms=(\S+)\r?$",
+    re.MULTILINE,
+)
 _LLAMA_PERF = re.compile(
     r"\b(?:common_perf_print|llama_perf_context_print|llama_print_timings):\s*(prompt eval|eval) time\s*="
     r"\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*(?:tokens|runs)"
@@ -161,8 +172,43 @@ def _gguf_has_chatml(model: Path) -> bool:
     return False
 
 
+def _executable(name: str | Path) -> str:
+    path = Path(shutil.which(os.fspath(name)) or name).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Executable not found: {name}")
+    if os.name == "nt" and path.suffix.lower() in {".bat", ".cmd"}:
+        raise ValueError("Pass a native engine executable")
+    return str(path)
+
+
+def _model_path(model: str | Path) -> Path:
+    path = Path(model).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Model not found: {model}")
+    return path
+
+
+def _fusionrt_options(kv_type: str | None, max_seq: int | None, profile: str | Path | None) -> list[str]:
+    if kv_type is not None and kv_type not in AUDIT_KV_TYPES:
+        raise ValueError("KV type must be f16 or q8_0")
+    if max_seq is not None and (type(max_seq) is not int or max_seq < 1):
+        raise ValueError("max_seq must be a positive integer")
+    options = []
+    for flag, value in (("--kv-type", kv_type), ("--max-seq", max_seq), ("--profile", profile)):
+        if value is not None:
+            options.extend([flag, str(value)])
+    return options
+
+
+def _creationflags() -> int:
+    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
 def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=180)
+    proc = subprocess.run(
+        command, capture_output=True, encoding="utf-8", errors="replace", timeout=180,
+        creationflags=_creationflags(),
+    )
     if proc.returncode:
         detail = (proc.stderr.strip() or proc.stdout.strip())[-2000:]
         raise RuntimeError(f"{Path(command[0]).name} exited with {proc.returncode}: {detail}")
@@ -194,6 +240,10 @@ def run_engine_diff(
     model: str | Path | None = None,
     prompt: str | None = None,
     steps: int = 16,
+    kv_type: str | None = None,
+    max_seq: int | None = None,
+    profile: str | Path | None = None,
+    fa: bool = False,
     trace_a: dict | str | Path | None = None,
     trace_b: dict | str | Path | None = None,
 ) -> dict:
@@ -209,29 +259,29 @@ def run_engine_diff(
     if not fusionrt or not model or prompt is None or not isinstance(steps, int) or steps < 1:
         raise ValueError(f"{mode} requires fusionrt, model, prompt and positive integer steps")
 
-    def executable(name: str | Path) -> str:
-        path = Path(shutil.which(os.fspath(name)) or name).resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"Executable not found: {name}")
-        if os.name == "nt" and path.suffix.lower() in {".bat", ".cmd"}:
-            raise ValueError("Pass a native engine executable")
-        return str(path)
-
-    model_path = Path(model).resolve()
-    if not model_path.is_file():
-        raise FileNotFoundError(f"Model not found: {model}")
-    command = [executable(fusionrt), "run", "--model", str(model_path), "--prompt", prompt, "--steps", str(steps)]
+    model_path = _model_path(model)
+    command = [
+        _executable(fusionrt), "run", "--model", str(model_path), "--prompt", prompt, "--steps", str(steps),
+        *_fusionrt_options(kv_type, max_seq, profile),
+    ]
     if mode == "vs-llama":
-        llama_exe = executable(llama or "llama-completion")
+        llama_exe = _executable(llama or "llama-completion")
         llama_prompt = prompt
         if _gguf_has_chatml(model_path):
             llama_prompt = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
         candidate = _run_fusionrt([*command, "--chatml"])
-        proc = _run([
+        llama_command = [
             llama_exe, "-m", str(model_path), "-ngl", "99", "-no-cnv", "--no-display-prompt",
             "--simple-io", "--no-escape", "--perf", "-p", llama_prompt, "-n", str(steps),
             "--temp", "0", "--seed", "42",
-        ])
+        ]
+        if fa or kv_type == "q8_0":
+            llama_command.extend(["-fa", "on"])
+        if kv_type is not None:
+            llama_command.extend(["-ctk", kv_type, "-ctv", kv_type])
+        if max_seq is not None:
+            llama_command.extend(["-c", str(max_seq)])
+        proc = _run(llama_command)
         baseline = {
             "metrics": parse_llama_timings(proc.stderr),
             "output_text": proc.stdout.removesuffix("\n\n").removesuffix(" [end of text]\n"),
@@ -292,4 +342,166 @@ def format_engine_diff_markdown(result: dict) -> str:
             f"| Decode throughput delta | {fmt(result['decode_delta_pct'], '%')} |",
             f"| Decode speedup | {fmt(result['speedup_factor'], '×')} |",
         ])
+    return "\n".join(lines) + "\n"
+
+
+def build_passkey_prompt(length: int, *, seed: int = 42, passkey: str | None = None) -> tuple[str, str]:
+    """Place a deterministic passkey halfway through an approximate token budget."""
+    if type(length) is not int or length < 1:
+        raise ValueError("Prompt length must be a positive integer")
+    if passkey is None:
+        passkey = str(random.Random(seed).randrange(100_000, 1_000_000))
+    if not passkey or any(char.isspace() for char in passkey):
+        raise ValueError("The passkey must be nonempty and contain no whitespace")
+    intro = "Remember the passkey hidden in the following text."
+    needle = f"The passkey is {passkey}. Remember it."
+    question = "What is the passkey? Answer with only the passkey.\nAnswer:"
+    count = max(0, length - len(f"{intro} {needle} {question}".split()))
+    words = "river road tree bird lamp book stone grass cloud field rain hill wind leaf sea sun".split()
+    filler = random.Random(f"{seed}:{length}").choices(words, k=count)
+    midpoint = count // 2
+    prompt = "\n".join((intro, " ".join(filler[:midpoint]), needle, " ".join(filler[midpoint:]), question))
+    return prompt, passkey
+
+
+def _request_fusionrt(port: int, route: str, timeout: float, payload: dict | None = None) -> dict:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        if payload is None:
+            connection.request("GET", route)
+        else:
+            connection.request("POST", route, json.dumps(payload), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        result = json.load(response)
+        if response.status != 200:
+            detail = result.get("error", {}).get("message", response.reason)
+            raise RuntimeError(f"fusionrt HTTP {response.status}: {detail}")
+        return result
+    finally:
+        connection.close()
+
+
+def _wait_for_fusionrt(proc: subprocess.Popen, port: int, log: Any) -> None:
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            log.seek(0)
+            detail = log.read().decode("utf-8", errors="replace").strip()[-2000:]
+            raise RuntimeError(f"fusionrt serve exited with {proc.returncode}: {detail}")
+        try:
+            if _request_fusionrt(port, "/health", 1)["status"] == "ok":
+                return
+        except (OSError, http.client.HTTPException):
+            time.sleep(0.1)
+    raise TimeoutError("fusionrt did not become ready")
+
+
+def _passkey_result(response: dict, log_text: str, elapsed_ms: float, passkey: str) -> dict:
+    matches = _SERVER_PREFILL.findall(log_text)
+    if not matches:
+        raise RuntimeError("fusionrt did not report prefill timings")
+    prompt_toks, prefilled_toks, prefill_ms = matches[-1]
+    usage = response["usage"]
+    prompt_tokens = int(prompt_toks)
+    if prompt_tokens != usage["prompt_tokens"]:
+        raise RuntimeError("fusionrt prefill timings did not match the response")
+    prefilled_tokens, prefill_ms = int(prefilled_toks), float(prefill_ms)
+    if not math.isfinite(prefill_ms) or prefill_ms < 0:
+        raise RuntimeError("fusionrt reported invalid prefill timing")
+    generated = usage["completion_tokens"]
+    output = response["choices"][0]["text"]
+    decode_ms = elapsed_ms - prefill_ms
+    return {
+        "passed": output.strip() == passkey, "output_text": output,
+        "prompt_toks": prompt_tokens, "prefilled_toks": prefilled_tokens, "gen_toks": generated,
+        "prefill_tok/s": prefilled_tokens * 1000 / prefill_ms if prefill_ms > 0 else None,
+        "decode_tok/s": generated * 1000 / decode_ms if decode_ms > 0 else None,
+    }
+
+
+def run_longctx_audit(
+    *,
+    fusionrt: str | Path,
+    model: str | Path,
+    lengths: tuple[int, ...] = (8192, 32768),
+    kv_types: tuple[str, ...] = AUDIT_KV_TYPES,
+    max_seq: int | None = None,
+    profile: str | Path | None = None,
+    seed: int = 42,
+    passkey: str | None = None,
+    steps: int = 16,
+) -> dict:
+    """Measure exact passkey retrieval for each context length and KV dtype."""
+    if not lengths or not kv_types or type(steps) is not int or steps < 1:
+        raise ValueError("Provide lengths, KV types and positive integer steps")
+    prompts = [(length, *build_passkey_prompt(length, seed=seed, passkey=passkey)) for length in lengths]
+    largest = max(lengths)
+    context = max_seq if max_seq is not None else largest + max(64, largest // 20) + steps
+    variants = [(kv_type, _fusionrt_options(kv_type, context, profile)) for kv_type in kv_types]
+    model_path = _model_path(model)
+    engine = _executable(fusionrt)
+    rows = []
+    for kv_type, options in variants:
+        with socket.socket() as local_socket:
+            local_socket.bind(("127.0.0.1", 0))
+            port = local_socket.getsockname()[1]
+        command = [engine, "serve", "--model", str(model_path), "--host", "127.0.0.1", "--port", str(port), *options]
+        # Use HTTP for prompts larger than Windows' command-line limit.
+        with tempfile.TemporaryFile() as log, subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=_creationflags(),
+        ) as proc:
+            try:
+                try:
+                    _wait_for_fusionrt(proc, port, log)
+                except (OSError, RuntimeError) as exc:
+                    rows.extend({
+                        "length": length, "kv_type": kv_type, "passkey": key, "passed": False, "error": str(exc),
+                    } for length, _, key in prompts)
+                    continue
+                for length, prompt, key in prompts:
+                    row = {"length": length, "kv_type": kv_type, "passkey": key}
+                    rows.append(row)
+                    start = time.monotonic()
+                    try:
+                        response = _request_fusionrt(port, "/v1/completions", 900, {
+                            "prompt": prompt, "max_tokens": steps, "temperature": 0,
+                        })
+                        elapsed_ms = (time.monotonic() - start) * 1000
+                        log.seek(0)
+                        row.update(_passkey_result(response, log.read().decode("utf-8", errors="replace"), elapsed_ms, key))
+                    except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError, TypeError, IndexError) as exc:
+                        row.update(passed=False, error=str(exc))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    rows.sort(key=lambda row: lengths.index(row["length"]))
+    return {
+        "model": model_path.name, "max_seq": context, "seed": seed, "steps": steps,
+        "passed": all(row["passed"] for row in rows), "runs": rows,
+        "decode_estimate": "Decode throughput uses request time minus engine-reported prefill time and includes HTTP and tokenization overhead.",
+    }
+
+
+def format_longctx_audit_markdown(result: dict) -> str:
+    def value(row: dict, key: str) -> str:
+        metric = row.get(key)
+        return f"{metric:.4g}" if metric is not None else "—"
+
+    lines = [
+        "# Long-context passkey audit", "",
+        f"Model {result['model']}, context limit {result['max_seq']:,} tokens, seed {result['seed']}.",
+        result["decode_estimate"], "",
+        "| Target tokens | Prompt tokens | KV type | Prefill tok/s | Estimated decode tok/s | Verdict |",
+        "| ---: | ---: | --- | ---: | ---: | --- |",
+    ]
+    for row in result["runs"]:
+        verdict = "PASS" if row["passed"] else "**FAIL**"
+        detail = row.get("error")
+        if detail:
+            clean_detail = " ".join(detail.split()).replace("|", "\\|")
+            verdict += f" ({clean_detail})"
+        lines.append(
+            f"| {row['length']:,} | {row.get('prompt_toks', '—')} | {row['kv_type']} | "
+            f"{value(row, 'prefill_tok/s')} | {value(row, 'decode_tok/s')} | {verdict} |"
+        )
     return "\n".join(lines) + "\n"

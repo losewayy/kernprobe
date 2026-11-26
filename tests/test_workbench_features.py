@@ -88,8 +88,8 @@ class WorkbenchTests(unittest.TestCase):
 
     def test_roofline_memory_tiers_use_empirical_l2_boundary(self) -> None:
         cliff = 10_000_000
-        trace = {"total_ms": 1, "ops": [
-            {"name": name, "kind": "gemv", "calls": 10, "total_ms": 0.5, "bytes": size, "flops": 0}
+        trace = {"total_ms": 10, "ops": [
+            {"name": name, "kind": "gemv", "calls": 10, "total_ms": 5, "bytes": size * 10, "flops": 0}
             for name, size in (("fits", cliff), ("exceeds", cliff + 1))
         ]}
         for bandwidth_key in ("measured_l2_bw_gbps", "l2_read_gbps"):

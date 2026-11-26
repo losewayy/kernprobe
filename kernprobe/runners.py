@@ -78,6 +78,7 @@ def find_vcvars64() -> str | None:
                 ],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
             ).strip()
             if out:
                 cand = Path(out.splitlines()[0]) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
@@ -131,6 +132,7 @@ def compile_cuda_dll(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
     else:
         cmd = [nvcc, "-shared", "-Xcompiler", "-fPIC", "-O3", f"-arch={arch}", *extra_flags, str(src), "-o", str(out)]
@@ -160,7 +162,10 @@ def compile_vulkan_probe(
     if not vk_sdk:
         raise FileNotFoundError("VULKAN_SDK environment variable is not set")
 
-    shader_proc = subprocess.run([glslc, str(comp), "-o", str(spv_out)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    shader_proc = subprocess.run(
+        [glslc, str(comp), "-o", str(spv_out)], capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
     if shader_proc.returncode != 0:
         raise RuntimeError(f"glslc failed:\n{shader_proc.stdout}\n{shader_proc.stderr}")
 
@@ -185,6 +190,7 @@ def compile_vulkan_probe(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
     else:
         cxx = shutil.which("g++") or shutil.which("clang++") or "g++"
@@ -289,7 +295,10 @@ class ExternalCliRunner:
                 cmd.extend(["--input", input_paths[0]])
             cmd.extend(["--output", str(out_npy), "--json", str(out_json), "--iters", str(iters)])
 
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"External CLI runner failed ({proc.returncode}): {' '.join(cmd)}\n"

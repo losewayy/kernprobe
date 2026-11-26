@@ -4,13 +4,29 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from typing import Any
 
 _CEILINGS = (
     "measured_hbm_bw_gbps", "measured_fp16_tc_tflops", "measured_int8_tc_tflops", "launch_floor_us",
 )
 _TIME_TO_US = {"ns": 0.001, "us": 1, "ms": 1000, "s": 1_000_000}
-_INT8 = re.compile(r"\b(?:int8|i8|s8)\b", re.IGNORECASE | re.ASCII)
+_INT8 = re.compile(r"\b(?:int8|i8|s8|mmq|q8 ?[01])\b", re.IGNORECASE | re.ASCII)
+_FP16 = re.compile(r"\b(?:fp16|f16|bf16)\b", re.IGNORECASE | re.ASCII)
+
+
+def _compute_dtype(op: dict) -> str:
+    kind = op["kind"].upper().replace("-", "_")
+    # Quantized KV storage does not make the attention or recurrent math INT8.
+    if kind.startswith(("GQA_ATTN_BLOCK", "GDN_RECURRENT_BLOCK")):
+        return "fp16"
+    for field in (kind, op.get("dtype"), op["name"]):
+        precision = (field or "").replace("_", " ").replace("-", " ")
+        if _INT8.search(precision):
+            return "int8"
+        if _FP16.search(precision):
+            return "fp16"
+    return "fp16"
 
 
 def _positive(value: Any) -> float | None:
@@ -72,7 +88,8 @@ def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
     bw = ceilings["measured_hbm_bw_gbps"]
     l2_cliff, l2_bw = ceilings["empirical_l2_bytes"], ceilings["l2_read_gbps"]
     estimate_note = (
-        f"Working-set estimate compares summed trace bytes with the empirical L2 cliff ({l2_cliff:,.0f} bytes). "
+        "The per-call working set (working_set_bytes when supplied, otherwise bytes per call) "
+        f"is compared with empirical_l2_bytes ({l2_cliff:,.0f} bytes). "
         "Actual cache hits require hardware counters."
         if l2_cliff is not None and l2_bw is not None
         else "L2 calibration is incomplete, so bandwidth is referenced to HBM."
@@ -85,16 +102,17 @@ def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
 
     ops = []
     for op in raw_ops:
-        name, kind = op["name"], op["kind"]
+        name = op["name"]
         calls, ms, byte_count, flops = op["calls"], op["total_ms"], op["bytes"], op["flops"]
         if not (isinstance(calls, int) and calls > 0 and _positive(ms)
                 and all(math.isfinite(n) and n >= 0 for n in (byte_count, flops))):
             raise ValueError(f"Invalid calls, time or work counters for op {name!r}")
-        precision = f"{op.get('dtype', '')} {kind} {name}".replace("_", " ").replace("-", " ")
-        dtype = "int8" if _INT8.search(precision) else "fp16"
+        dtype = _compute_dtype(op)
         compute = ceilings[f"measured_{dtype}_tc_tflops"]
         avg_us, achieved_bw, achieved_compute = ms * 1000 / calls, byte_count / (ms * 1e6), flops / (ms * 1e9)
-        l2_candidate = l2_cliff is not None and l2_bw is not None and byte_count <= l2_cliff
+        bytes_per_call = byte_count / calls
+        working_set_bytes = _positive(op.get("working_set_bytes")) or bytes_per_call
+        l2_candidate = l2_cliff is not None and l2_bw is not None and working_set_bytes <= l2_cliff
         hbm_ratio = achieved_bw / bw if bw else None
         intensity = flops / byte_count if byte_count else (None if flops else 0.0)
         ridge = compute * 1000 / bw if compute and bw else None
@@ -115,6 +133,7 @@ def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
             gain = (1 / new_time - 1) * 100 if new_time > 0 else None
         ops.append({
             **op, "time_share_pct": share * 100, "avg_us": avg_us, "achieved_gbps": achieved_bw,
+            "bytes_per_call": bytes_per_call, "compute_dtype": dtype,
             "achieved_tflops": achieved_compute, "arithmetic_intensity": intensity,
             "memory_tier": "l2_candidate" if l2_candidate else "hbm", "estimate_note": estimate_note,
             "hbm_bandwidth_pct": hbm_ratio * 100 if hbm_ratio is not None else None,
@@ -131,7 +150,7 @@ def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
 
 def format_roofline_markdown(result: dict) -> str:
     columns = (
-        "total_ms", "time_share_pct", "avg_us", "achieved_gbps", "achieved_tflops",
+        "total_ms", "time_share_pct", "avg_us", "bytes_per_call", "achieved_gbps", "achieved_tflops",
         "arithmetic_intensity", "hbm_bandwidth_pct", "l2_bandwidth_pct",
         "bottleneck", "ceiling_pct", "projected_e2e_gain_pct",
     )
@@ -143,12 +162,104 @@ def format_roofline_markdown(result: dict) -> str:
     if result["ops"]:
         lines.extend([result["ops"][0]["estimate_note"], ""])
     lines.extend([
-        "| Op | Memory tier | ms | Time % | µs/call | Effective GB/s | TFLOP/s | FLOP/B | HBM ref % | L2 ref % | Limit | Ceiling % | E2E gain % |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
+        "| Op | Memory tier | ms | Time % | µs/call | Bytes/call | Effective GB/s | TFLOP/s | FLOP/B | HBM ref % | L2 ref % | Limit | Ceiling % | E2E gain % |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
     ])
     for op in result["ops"]:
         name = op["name"].replace("|", "\\|").replace("\n", " ")
         values = [op[col] for col in columns]
         cells = ["—" if value is None else f"{value:.4g}" if isinstance(value, (int, float)) else value for value in values]
         lines.append("| " + " | ".join([name, tiers[op["memory_tier"]], *cells]) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def _ops_by_name(ops: list[dict]) -> dict[str, dict[str, dict]]:
+    by_name = defaultdict(dict)
+    for op in ops:
+        name, kind = op["name"], op["kind"]
+        if kind in by_name[name]:
+            raise ValueError(f"Duplicate operator trace entry: {name!r} ({kind})")
+        by_name[name][kind] = op
+    return by_name
+
+
+def _verdict(delta: float) -> str:
+    if delta > 0:
+        return "regression"
+    if delta < 0:
+        return "improvement"
+    return "unchanged"
+
+
+def diff_ops_roofline(hw_profile: dict, base_trace: dict, target_trace: dict) -> dict:
+    """Compare operator times and ceiling attribution across two traces."""
+    base = attribute_ops_roofline(hw_profile, base_trace)
+    target = attribute_ops_roofline(hw_profile, target_trace)
+    base_ops, target_ops = _ops_by_name(base["ops"]), _ops_by_name(target["ops"])
+    rows = []
+
+    def append_row(name: str, before: dict, after: dict) -> None:
+        base_ms, target_ms = before.get("total_ms", 0), after.get("total_ms", 0)
+        delta = target_ms - base_ms
+        base_limit, target_limit = before.get("bottleneck"), after.get("bottleneck")
+        rows.append({
+            "name": name, "base_kind": before.get("kind"), "target_kind": after.get("kind"),
+            "base_ms": base_ms, "target_ms": target_ms, "delta_ms": delta,
+            "speedup": base_ms / target_ms if base_ms and target_ms else None,
+            "base_ceiling_pct": before.get("ceiling_pct"), "target_ceiling_pct": after.get("ceiling_pct"),
+            "bottleneck_shift": (
+                f"{base_limit or 'unknown'} → {target_limit or 'unknown'}"
+                if before and after and base_limit != target_limit else None
+            ),
+            "verdict": _verdict(delta),
+        })
+
+    for name in sorted(base_ops.keys() | target_ops.keys()):
+        before, after = base_ops.get(name, {}), target_ops.get(name, {})
+        for kind in sorted(before.keys() & after.keys()):
+            append_row(name, before.pop(kind), after.pop(kind))
+        # A unique unmatched pair also represents the same op after a kernel change.
+        if len(before) == len(after) == 1:
+            append_row(name, before.popitem()[1], after.popitem()[1])
+        for op in before.values():
+            append_row(name, op, {})
+        for op in after.values():
+            append_row(name, {}, op)
+
+    base_ms, target_ms = base["total_ms"], target["total_ms"]
+    delta = target_ms - base_ms
+    return {
+        "base_model": base["model"], "target_model": target["model"],
+        "base_mode": base["mode"], "target_mode": target["mode"],
+        "base_ms": base_ms, "target_ms": target_ms, "delta_ms": delta,
+        "speedup": base_ms / target_ms, "delta_pct": delta / base_ms * 100,
+        "verdict": _verdict(delta), "ops": sorted(rows, key=lambda op: abs(op["delta_ms"]), reverse=True),
+    }
+
+
+def format_roofline_diff_markdown(diff: dict) -> str:
+    def cell(value: str | float | None) -> str:
+        if value is None:
+            return "—"
+        if isinstance(value, str):
+            return value.replace("|", "\\|").replace("\n", " ")
+        return f"{value:.4g}"
+
+    lines = [
+        "# Roofline Diff", "",
+        f"Base {cell(diff['base_model'])} ({cell(diff['base_mode'])}), "
+        f"target {cell(diff['target_model'])} ({cell(diff['target_mode'])}).", "",
+        f"Total {diff['base_ms']:.4g} → {diff['target_ms']:.4g} ms "
+        f"({diff['delta_pct']:+.2f}%, {diff['speedup']:.4g}×, **{diff['verdict']}**).", "",
+        "| Op | Base kind | Target kind | Base ms | Target ms | Δ ms | Speedup | Base ceiling % | Target ceiling % | Bottleneck shift | Verdict |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    ]
+    for row in diff["ops"]:
+        values = [cell(row[key]) for key in ("name", "base_kind", "target_kind", "base_ms", "target_ms")]
+        values.extend([
+            f"{row['delta_ms']:+.4g}", f"{row['speedup']:.4g}×" if row["speedup"] is not None else "—",
+            cell(row["base_ceiling_pct"]), cell(row["target_ceiling_pct"]), cell(row["bottleneck_shift"]),
+            f"**{row['verdict']}**" if row["verdict"] != "unchanged" else "unchanged",
+        ])
+        lines.append("| " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
