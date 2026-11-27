@@ -148,8 +148,8 @@ class TestWave2Audits(unittest.TestCase):
                     tmp_path / name
                     for name in ("fusionrt.exe", "llama-completion.exe", "test.gguf", "GPU profile %1.json", "diff.json")
                 ]
-                fusionrt.touch()
-                llama.touch()
+                fusionrt.touch(mode=0o755)
+                llama.touch(mode=0o755)
                 model.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, 0))
                 fusion_output = (
                     "prompt_toks=5 gen_toks=4 prefill_tok/s=800 decode_tok/s=220\n"
@@ -188,7 +188,7 @@ class TestWave2Audits(unittest.TestCase):
             ), "")
         with tempfile.TemporaryDirectory() as tmp:
             engine, model = (Path(tmp) / name for name in ("fusionrt.exe", "test.gguf"))
-            engine.touch()
+            engine.touch(mode=0o755)
             model.touch()
             for a, b, index, error in [([20, 21], [20, 22], 1, None), ([], [], None, "zero_generated_tokens")]:
                 with self.subTest(a=a, b=b), patch("kernprobe.engine_audit.subprocess.run", side_effect=[output(a), output(b)]):
@@ -198,6 +198,9 @@ class TestWave2Audits(unittest.TestCase):
                     self.assertEqual(result["fused"]["generated_ids"], a)
                     self.assertEqual(result["first_diverging_token_idx"], index)
                     self.assertEqual(result["failure_reason"], error)
+                    if index is not None:
+                        first = result["first_token_divergence"]
+                        self.assertEqual((first["index"], first["base_context"], first["target_context"]), (index, b, a))
 
     def test_layertrace_checks_unsampled_mean_and_max_abs(self):
         row = {"layer": 0, "op": "layer_out", "sample": [1.0] * 16, "norm_l2": 10.0, "mean": 0.1, "max_abs": 2.0}
@@ -259,7 +262,7 @@ class TestWave2Audits(unittest.TestCase):
             fusionrt, model, profile, out, md = [
                 tmp_path / name for name in ("fusionrt.exe", "test.gguf", "profile.json", "audit.json", "audit.md")
             ]
-            fusionrt.touch()
+            fusionrt.touch(mode=0o755)
             model.touch()
             prompts = {}
             launches = []
@@ -338,7 +341,7 @@ class TestWave2Audits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             fusionrt, model, out = [tmp_path / name for name in ("fusionrt.exe", "test.gguf", "audit.json")]
-            fusionrt.touch()
+            fusionrt.touch(mode=0o755)
             model.touch()
             args = [
                 "longctx-audit", "--fusionrt", str(fusionrt), "--model", str(model),

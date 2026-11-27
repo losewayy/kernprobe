@@ -26,6 +26,12 @@ def read_json_object(path: Path | str) -> dict[str, Any]:
     return data
 
 
+def validate_token_ids(value: object, field: str) -> list[int]:
+    if not isinstance(value, list) or any(type(token) is not int or token < 0 for token in value):
+        raise ValueError(f"{field} must be an array of nonnegative integer token IDs")
+    return value
+
+
 def load_schema(path: Path | str | None = None) -> dict[str, Any]:
     """Load the canonical bench_report.v1.json schema."""
     target = Path(path) if path is not None else SCHEMA_PATH

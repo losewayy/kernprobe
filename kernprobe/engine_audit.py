@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from kernprobe.model_files import gguf_has_chatml as _gguf_has_chatml
+from kernprobe.receipt import first_token_divergence, format_token_divergence
 from kernprobe.runners import find_native_executable
 from kernprobe.schema import read_json_object
 
@@ -288,12 +289,15 @@ def run_engine_diff(
         candidate = _run_fusionrt(command)
         baseline = _run_fusionrt([*command, "--unfused"])
         ids_a, ids_b = candidate["generated_ids"], baseline["generated_ids"]
-        index = next((i for i, (a, b) in enumerate(zip_longest(ids_a, ids_b)) if a != b), None)
-        prompt_match = candidate["prompt_ids"] == baseline["prompt_ids"]
+        committed = first_token_divergence(ids_b, ids_a, sequence="committed")
+        prompt_diff = first_token_divergence(baseline["prompt_ids"], candidate["prompt_ids"], sequence="prompt")
+        prompt_match = prompt_diff is None
         failure = "zero_generated_tokens" if not ids_a or not ids_b else "prompt_ids_mismatch" if not prompt_match else None
         comparison = {
-            "exact_match": failure is None and index is None, "comparison_kind": "generated_token_ids",
-            "prompt_ids_match": prompt_match, "failure_reason": failure, "first_diverging_token_idx": index,
+            "exact_match": failure is None and committed is None, "comparison_kind": "generated_token_ids",
+            "prompt_ids_match": prompt_match, "failure_reason": failure,
+            "first_diverging_token_idx": committed["index"] if committed else None,
+            "first_token_divergence": prompt_diff or committed,
         }
         runs = {"fused": candidate, "unfused": baseline}
     prefill = _phase_speedup(candidate, baseline, "prefill")
@@ -341,6 +345,8 @@ def format_engine_diff_markdown(result: dict) -> str:
             f"| Decode throughput delta | {fmt(result['decode_delta_pct'], '%')} |",
             f"| Decode speedup | {fmt(result['speedup_factor'], '×')} |",
         ])
+        if divergence := result.get("first_token_divergence"):
+            lines.extend(["", format_token_divergence(divergence).rstrip()])
     return "\n".join(lines) + "\n"
 
 

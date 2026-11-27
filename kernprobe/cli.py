@@ -35,6 +35,8 @@ from kernprobe.engine_audit import (
     run_longctx_audit,
 )
 from kernprobe.mcp import run_mcp_stdio
+from kernprobe.quality import evaluate_quality, format_quality_markdown
+from kernprobe.receipt import diff_receipts, format_token_divergence, make_receipt
 from kernprobe.roofline import (
     attribute_ops_roofline,
     diff_ops_roofline,
@@ -415,6 +417,61 @@ def _cmd_engine_diff(args: argparse.Namespace) -> int:
     return int(mismatch or regression)
 
 
+def _read_run(path: str, key: str | None) -> dict:
+    data = read_json_object(path)
+    if key is None:
+        return data
+    run = data.get(key)
+    if not isinstance(run, dict):
+        raise ValueError(f"{path} has no run object named {key!r}")
+    return run
+
+
+def _cmd_receipt(args: argparse.Namespace) -> int:
+    try:
+        receipt = make_receipt(args.model, _read_run(args.run, args.run_key), read_json_object(args.metadata))
+        payload = json.dumps(receipt, indent=2, allow_nan=False) + "\n"
+        if args.out:
+            Path(args.out).write_text(payload, encoding="utf-8")
+        else:
+            print(payload, end="")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _cmd_receipt_diff(args: argparse.Namespace) -> int:
+    try:
+        result = diff_receipts(
+            _read_run(args.base, args.base_run_key), _read_run(args.target, args.target_run_key), context=args.context,
+        )
+        first = result["first_token_divergence"]
+        report = "# Receipt diff\n\n" + (format_token_divergence(first) if first else "Token IDs match.\n")
+        if changes := result["metadata_differences"]:
+            report += "\nChanged metadata fields: " + ", ".join(changes) + "\n"
+        _write_workbench_report(result, report, args)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return int(args.fail_on_mismatch and not result["tokens_match"])
+
+
+def _cmd_quality_diff(args: argparse.Namespace) -> int:
+    try:
+        limit = args.max_kld
+        if limit is not None and (not math.isfinite(limit) or limit < 0):
+            raise ValueError("--max-kld must be finite and nonnegative")
+        result = evaluate_quality(
+            read_json_object(args.base), read_json_object(args.target), near_tie_margin=args.near_tie_margin,
+        )
+        _write_workbench_report(result, format_quality_markdown(result), args)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return int(limit is not None and any(row["max_kld"] > limit for row in result["buckets"].values()))
+
+
 def _cmd_roofline(args: argparse.Namespace) -> int:
     try:
         result = attribute_ops_roofline(read_json_object(args.profile), read_json_object(args.trace))
@@ -590,6 +647,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_engine.add_argument("--fail-on-mismatch", action="store_true")
     p_engine.add_argument("--fail-on-regression", type=float, metavar="PCT", help="Fail on a throughput drop greater than PCT")
     p_engine.set_defaults(func=_cmd_engine_diff)
+
+    p_receipt = sub.add_parser("receipt", help="Record model and generation provenance")
+    p_receipt.add_argument("--model", required=True, help="Model file to hash with SHA-256")
+    p_receipt.add_argument("--run", required=True, help="Run JSON containing prompt_ids and generated_ids")
+    p_receipt.add_argument("--run-key", help="Select a run object from an engine-diff report")
+    p_receipt.add_argument("--metadata", required=True, help="JSON with git_commit, build, device_uuid, template, sampling and seed")
+    p_receipt.add_argument("--out", help="Write the receipt JSON to this path")
+    p_receipt.set_defaults(func=_cmd_receipt)
+
+    p_receipt_diff = sub.add_parser("receipt-diff", help="Locate the first divergent prompt or committed token")
+    p_receipt_diff.add_argument("--base", required=True, help="Reference receipt or run JSON")
+    p_receipt_diff.add_argument("--target", required=True, help="Candidate receipt or run JSON")
+    p_receipt_diff.add_argument("--base-run-key", help="Select a base run object from an engine-diff report")
+    p_receipt_diff.add_argument("--target-run-key", help="Select a target run object from an engine-diff report")
+    p_receipt_diff.add_argument("--context", type=int, default=4, help="Tokens on each side of the mismatch")
+    p_receipt_diff.add_argument("--out", help="Write the JSON summary to this path")
+    p_receipt_diff.add_argument("--md", help="Write the Markdown report to this path")
+    p_receipt_diff.add_argument("--fail-on-mismatch", action="store_true")
+    p_receipt_diff.set_defaults(func=_cmd_receipt_diff)
+
+    p_quality = sub.add_parser("quality-diff", help="Compare paired next-token logits on a shared token sequence")
+    p_quality.add_argument("--base", required=True, help="Reference logit capture JSON")
+    p_quality.add_argument("--target", required=True, help="Candidate logit capture JSON")
+    p_quality.add_argument("--near-tie-margin", type=float, default=0.1, help="Top-2 logit gap counted as a near tie")
+    p_quality.add_argument("--max-kld", type=float, help="Fail if any paired KLD exceeds this limit")
+    p_quality.add_argument("--out", help="Write the JSON summary to this path")
+    p_quality.add_argument("--md", help="Write the Markdown report to this path")
+    p_quality.set_defaults(func=_cmd_quality_diff)
 
     p_roofline = sub.add_parser("roofline", help="Rank per-op GPU bottlenecks against measured hardware ceilings")
     p_roofline.add_argument("--profile", required=True, help="inferpeak device profile or benchmark report JSON")
