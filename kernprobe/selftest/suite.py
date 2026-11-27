@@ -31,7 +31,7 @@ BUILD_DIR = REPO_ROOT / "build"
 def ensure_cuda_faults_dll(arch: str = "sm_120") -> Path:
     cu_src = SELFTEST_DIR / "cuda_faults.cu"
     ext = ".dll" if os.name == "nt" else ".so"
-    dll_path = BUILD_DIR / f"kernprobe_faults{ext}"
+    dll_path = BUILD_DIR / f"kernprobe_faults_{arch}{ext}"
     if not dll_path.exists() or cu_src.stat().st_mtime > dll_path.stat().st_mtime:
         compile_cuda_dll(cu_src, dll_path, arch=arch)
     return dll_path
@@ -82,8 +82,9 @@ def run_fault_injection_suite(include_triton: bool = True, include_vulkan: bool 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA device is required to run kernprobe GPU self-tests")
 
-    device = "cuda:0"
-    props = torch.cuda.get_device_properties(0)
+    device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    device = f"cuda:{device}"
     arch = f"sm_{props.major}{props.minor}"
     dll_path = ensure_cuda_faults_dll(arch=arch)
     runner = CudaDllRunner(dll_path)
@@ -384,6 +385,15 @@ def run_fault_injection_suite(include_triton: bool = True, include_vulkan: bool 
                     },
                 }
             )
+        else:
+            results.append({
+                "id": "vulkan_timestamp_and_diff",
+                "fault_class": "vulkan_integration",
+                "backend": "vulkan",
+                "status": "skip",
+                "passed": False,
+                "details": {"reason": "Vulkan probe executable could not be built"},
+            })
 
     total = len(results)
     passed = sum(1 for r in results if r["passed"])
@@ -391,6 +401,6 @@ def run_fault_injection_suite(include_triton: bool = True, include_vulkan: bool 
         "total": total,
         "passed": passed,
         "failed": total - passed,
-        "all_passed": passed == total,
+        "all_passed": total > 0 and passed == total,
         "results": results,
     }

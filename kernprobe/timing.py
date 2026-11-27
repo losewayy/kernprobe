@@ -199,6 +199,13 @@ class BenchConfig:
     device_index: int = 0
     measure_graph_split: bool = True
     nvml_sample_every: int = 10
+    use_cuda: bool | None = None
+
+    def validate(self) -> None:
+        if self.measured_iters < 1:
+            raise ValueError("measured_iters must be at least 1")
+        if self.warmup_iters < 0:
+            raise ValueError("warmup_iters must be nonnegative")
 
 
 def benchmark_single(
@@ -211,9 +218,10 @@ def benchmark_single(
     Returns (timing_stats_dict, methodology_metadata).
     """
     cfg = config or BenchConfig()
-    use_cuda = torch.cuda.is_available()
-    active_flusher = flusher if flusher is not None else (L2CacheFlusher(cfg.device_index) if cfg.l2_flush else None)
-    nvml = NvmlSampler(cfg.device_index)
+    cfg.validate()
+    use_cuda = torch.cuda.is_available() if cfg.use_cuda is None else cfg.use_cuda
+    active_flusher = (flusher or L2CacheFlusher(cfg.device_index)) if cfg.l2_flush and use_cuda else None
+    nvml = NvmlSampler(cfg.device_index if use_cuda else None)
     t0_perf = time.perf_counter()
     samples_telemetry: list[ClockTempSample] = [nvml.sample(t0_perf)]
 
@@ -277,9 +285,10 @@ def benchmark_interleaved_ab(
 ) -> dict[str, Any]:
     """Run strictly interleaved A-B-A-B anti-noise timing with L2 flush before every call."""
     cfg = config or BenchConfig()
-    use_cuda = torch.cuda.is_available()
-    active_flusher = flusher if flusher is not None else (L2CacheFlusher(cfg.device_index) if cfg.l2_flush else None)
-    nvml = NvmlSampler(cfg.device_index)
+    cfg.validate()
+    use_cuda = torch.cuda.is_available() if cfg.use_cuda is None else cfg.use_cuda
+    active_flusher = (flusher or L2CacheFlusher(cfg.device_index)) if cfg.l2_flush and use_cuda else None
+    nvml = NvmlSampler(cfg.device_index if use_cuda else None)
     t0_perf = time.perf_counter()
     samples_telemetry: list[ClockTempSample] = [nvml.sample(t0_perf)]
 

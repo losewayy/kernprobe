@@ -21,14 +21,17 @@ def _make_sample_report(entries: list[dict]) -> dict:
         "tool": {"name": "kernprobe", "version": "0.2.0"},
         "hardware": {
             "host": {"os": "Windows 11", "arch": "AMD64"},
-            "devices": [{"index": 0, "name": "Test GPU", "backend": "cuda"}],
+            "devices": [{
+                "index": 0, "name": "Test GPU", "backend": "cuda",
+                "device_uuid": "00000000-0000-4000-8000-000000000001",
+            }],
         },
         "methodology": {
             "l2_flush": {"enabled": True, "buffer_bytes": 75497472, "device_l2_bytes": 37748736},
             "interleaved_ab": {"enabled": True, "pattern": "ABBA"},
             "timer_backend": "cuda_event",
         },
-        "benchmarks": entries,
+        "benchmarks": [{"shape": [8, 8], "dtype": "fp16"} | entry for entry in entries],
     }
 
 
@@ -153,6 +156,7 @@ class TestEcosystemIntegration(unittest.TestCase):
             p1 = subprocess.run(
                 [sys.executable, "-m", "kernprobe", "compare", str(b_path), str(t_path), "--out", str(out_md)],
                 capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 text=True,
                 encoding="utf-8",
                 env=env,
@@ -166,6 +170,7 @@ class TestEcosystemIntegration(unittest.TestCase):
                     str(b_path), str(t_path), "--fail-on-regression", "--out", str(out_json),
                 ],
                 capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 text=True,
                 encoding="utf-8",
                 env=env,
@@ -235,6 +240,7 @@ class TestEcosystemIntegration(unittest.TestCase):
             [sys.executable, "-m", "kernprobe", "mcp"],
             input=stdin_payload,
             capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             text=True,
             encoding="utf-8",
             env=env,
@@ -256,8 +262,10 @@ class TestEcosystemIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             out_json = Path(tmpdir) / "inferpeak_cpu.json"
             proc = subprocess.run(
-                [str(exe), "--backend", "cpu", "--suite", "launch", "--iters", "3", "--warmup", "1", "--json", str(out_json)],
+                [str(exe), "--backend", "cpu", "--suite", "gemm", "--quick", "--iters", "3", "--warmup", "0",
+                 "--json", str(out_json)],
                 capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -266,6 +274,10 @@ class TestEcosystemIntegration(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             report = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(validate_report(report), [])
+            self.assertEqual(report["methodology"]["interleaved_ab"]["warmup_iters"], 0)
+            self.assertTrue(report["benchmarks"])
+            for entry in report["benchmarks"]:
+                self.assertEqual(entry["timing"]["samples_count"], 3)
 
     def test_validate_fusionrt_report_if_present(self) -> None:
         exe = _find_sibling_bin("FUSIONRT_BIN", "fusionrt/build/fusionrt.exe")
@@ -276,6 +288,7 @@ class TestEcosystemIntegration(unittest.TestCase):
             proc = subprocess.run(
                 [str(exe), "bench", "--suite", "kernels", "--iters", "3", "--output", str(out_json)],
                 capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -286,6 +299,7 @@ class TestEcosystemIntegration(unittest.TestCase):
                 proc = subprocess.run(
                     [str(exe), "bench", "--output", str(out_json)],
                     capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
@@ -304,11 +318,16 @@ class TestEcosystemIntegration(unittest.TestCase):
             cmd = [
                 sys.executable, "-m", "kernprobe", "suite",
                 "--out-dir", tmpdir, "--skip-selftest", "--quick",
-                "--inferpeak", str(ip_exe) if ip_exe else "nonexistent_ip",
-                "--fusionrt", str(fr_exe) if fr_exe else "nonexistent_fr",
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=180)
-            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            if ip_exe:
+                cmd.extend(["--inferpeak", str(ip_exe)])
+            if fr_exe:
+                cmd.extend(["--fusionrt", str(fr_exe)])
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=180,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            self.assertEqual(proc.returncode, int(not (ip_exe or fr_exe)), proc.stderr + proc.stdout)
             summary = Path(tmpdir) / "suite_summary.md"
             self.assertTrue(summary.exists())
             self.assertIn("GPU Toolchain Suite Summary", summary.read_text(encoding="utf-8"))

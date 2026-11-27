@@ -13,6 +13,7 @@ from kernprobe import __version__
 from kernprobe.adversarial import check_cuda_graph_safety, generate_adversarial_suite
 from kernprobe.auditor import AuditThresholds, audit_tensors
 from kernprobe.compare import compare_reports, format_compare_markdown
+from kernprobe.device import DeviceSelectionError, device_context, device_metadata, graph_split_status, resolve_device
 from kernprobe.engine_audit import format_engine_diff_markdown, run_engine_diff
 from kernprobe.roofline import attribute_ops_roofline, format_roofline_markdown
 from kernprobe.runners import load_callable
@@ -23,6 +24,11 @@ from kernprobe.timing import BenchConfig, benchmark_interleaved_ab, benchmark_si
 
 
 def list_tools() -> list[dict[str, Any]]:
+    kernel_device = {
+        "type": ["string", "integer"],
+        "description": "auto, cpu, cuda, cuda:N, or a nonnegative CUDA device index",
+        "default": "auto",
+    }
     return [
         {
             "name": "probe_hardware",
@@ -49,7 +55,7 @@ def list_tools() -> list[dict[str, Any]]:
                     "target": {"type": "string", "description": "Target callable 'pkg.mod:fn' or 'file.py:fn'"},
                     "reference": {"type": "string", "description": "FP64 reference callable 'pkg.mod:fn'"},
                     "dtype": {"type": "string", "enum": ["fp32", "fp16", "bf16", "int8"], "default": "fp16"},
-                    "device": {"type": "integer", "minimum": 0, "default": 0},
+                    "device": kernel_device,
                     "rel_l2": {"type": "number", "default": 0.01},
                     "min_sqnr_db": {"type": "number", "default": 30.0},
                     "include_extremes": {"type": "boolean", "default": True},
@@ -72,7 +78,7 @@ def list_tools() -> list[dict[str, Any]]:
                     "baseline": {"type": "string", "description": "Optional baseline callable for A-B-A-B comparison"},
                     "shape": {"type": "array", "items": {"type": "integer", "minimum": 1}, "default": [129, 71]},
                     "dtype": {"type": "string", "enum": ["fp32", "fp16", "bf16"], "default": "fp16"},
-                    "device": {"type": "integer", "minimum": 0, "default": 0},
+                    "device": kernel_device,
                     "warmup_iters": {"type": "integer", "minimum": 0, "default": 10},
                     "measured_iters": {"type": "integer", "minimum": 1, "default": 30},
                     "l2_flush": {"type": "boolean", "default": True},
@@ -167,7 +173,9 @@ def _dtype_from_str(name: str) -> torch.dtype:
     return table[name]
 
 
-def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def _handle_tool_call(
+    name: str, args: dict[str, Any], device: torch.device | None = None,
+) -> tuple[str, dict[str, Any]]:
     if name == "engine_diff":
         mode = args.get("mode", "trace-diff")
         if mode not in ("trace-diff", "fused-vs-unfused"):
@@ -240,8 +248,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
         target_spec = str(args["target"])
         ref_spec = str(args["reference"])
         dtype_str = str(args.get("dtype", "fp16"))
-        dev = int(args.get("device", 0))
-        device = f"cuda:{dev}" if torch.cuda.is_available() else "cpu"
+        assert device is not None
+        dev = device.index or 0
+        use_cuda = device.type == "cuda"
+        check_graph = bool(args.get("check_graph", True))
         target_fn = load_callable(target_spec)
         ref_fn = load_callable(ref_spec)
         thresholds = AuditThresholds(
@@ -269,7 +279,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
                 "id": c.name,
                 "suite": "adversarial_audit",
                 "name": f"{target_spec}:{c.name}",
-                "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                "backend": "pytorch" if use_cuda else "cpu",
                 "device_index": dev,
                 "dtype": dtype_str,
                 "shape": list(c.inputs_target[0].shape),
@@ -280,8 +290,9 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
                 entry["numerical_audit"] = aud
             entries.append(entry)
 
-        if args.get("check_graph", True) and torch.cuda.is_available():
-            g_res = check_cuda_graph_safety(target_fn, cases[0].inputs_target)
+        if check_graph and use_cuda:
+            sample_in = cases[0].inputs_target
+            g_res = check_cuda_graph_safety(target_fn, sample_in)
             entries.append(
                 {
                     "id": "cuda_graph_safety",
@@ -289,20 +300,27 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
                     "name": f"{target_spec}:cuda_graph_safety",
                     "backend": "cuda",
                     "device_index": dev,
+                    "dtype": dtype_str,
+                    "shape": list(sample_in[0].shape),
                     "status": "pass" if g_res.safe else "fail",
                     "notes": g_res.error or "CUDA Graph capture/replay ok",
                 }
             )
         passed = sum(1 for e in entries if e["status"] == "pass")
+        hw = collect_hardware_info(device.index)
         report = {
             "schema_version": "bench_report.v1",
             "generated_at": utc_now_iso(),
             "tool": {"name": "kernprobe", "version": __version__, "command": "mcp:audit_kernel"},
-            "hardware": collect_hardware_info(dev),
+            "hardware": hw,
             "methodology": {
                 "l2_flush": {"enabled": False, "buffer_bytes": 0},
                 "interleaved_ab": {"enabled": False},
-                "timer_backend": "cuda_event" if torch.cuda.is_available() else "cpu_chrono",
+                "timer_backend": "cuda_event" if use_cuda else "cpu_chrono",
+                **device_metadata(
+                    args.get("device", "auto"), device, cuda_graph_safety=check_graph,
+                    nvml_telemetry=hw["nvml_telemetry"]["available"] or "NVML telemetry unavailable",
+                ),
             },
             "benchmarks": entries,
             "summary": {
@@ -321,8 +339,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
         baseline_spec = args.get("baseline")
         shape = [int(x) for x in args.get("shape", [129, 71])]
         dtype_str = str(args.get("dtype", "fp16"))
-        dev = int(args.get("device", 0))
-        device = f"cuda:{dev}" if torch.cuda.is_available() else "cpu"
+        assert device is not None
+        dev = device.index or 0
         inp = torch.randn(*shape, dtype=_dtype_from_str(dtype_str), device=device)
         fn_a = load_callable(target_spec)
         cfg = BenchConfig(
@@ -331,6 +349,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
             l2_flush=bool(args.get("l2_flush", True)),
             device_index=dev,
             measure_graph_split=bool(args.get("graph_split", True)),
+            use_cuda=device.type == "cuda",
         )
         entries = []
         if baseline_spec:
@@ -342,7 +361,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
                     "id": "target",
                     "suite": "microbenchmark",
                     "name": target_spec,
-                    "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                    "backend": "pytorch" if cfg.use_cuda else "cpu",
                     "device_index": dev,
                     "dtype": dtype_str,
                     "shape": shape,
@@ -355,7 +374,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
                     "id": "baseline",
                     "suite": "microbenchmark",
                     "name": str(baseline_spec),
-                    "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                    "backend": "pytorch" if cfg.use_cuda else "cpu",
                     "device_index": dev,
                     "dtype": dtype_str,
                     "shape": shape,
@@ -371,7 +390,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
                     "id": "target",
                     "suite": "microbenchmark",
                     "name": target_spec,
-                    "backend": "pytorch" if device.startswith("cuda") else "cpu",
+                    "backend": "pytorch" if cfg.use_cuda else "cpu",
                     "device_index": dev,
                     "dtype": dtype_str,
                     "shape": shape,
@@ -381,11 +400,17 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> tuple[str, dict[str, A
             )
             summary = f"bench_kernel {target_spec}: median={stats['median']}us iqr={stats['iqr']}us"
 
+        hw = collect_hardware_info(device.index)
+        methodology.update(device_metadata(
+            args.get("device", "auto"), device, l2_flush=cfg.l2_flush,
+            cuda_graph_split=graph_split_status(cfg.measure_graph_split, entries),
+            nvml_telemetry=hw["nvml_telemetry"]["available"] or "NVML telemetry unavailable",
+        ))
         report = {
             "schema_version": "bench_report.v1",
             "generated_at": utc_now_iso(),
             "tool": {"name": "kernprobe", "version": __version__, "command": "mcp:bench_kernel"},
-            "hardware": collect_hardware_info(dev),
+            "hardware": hw,
             "methodology": methodology,
             "benchmarks": entries,
             "summary": {
@@ -434,7 +459,12 @@ def handle_jsonrpc_message(raw_line: str) -> dict[str, Any] | None:
         if not isinstance(arguments, dict):
             return _rpc_err(req_id, -32602, "params.arguments must be an object")
         try:
-            summary, payload = _handle_tool_call(tool_name, arguments)
+            if tool_name in ("audit_kernel", "bench_kernel"):
+                device = resolve_device(arguments.get("device", "auto"))
+                with device_context(device):
+                    summary, payload = _handle_tool_call(tool_name, arguments, device)
+            else:
+                summary, payload = _handle_tool_call(tool_name, arguments)
             return _respond(
                 req_id,
                 {
@@ -444,6 +474,10 @@ def handle_jsonrpc_message(raw_line: str) -> dict[str, Any] | None:
                     ]
                 },
             )
+        except DeviceSelectionError as exc:
+            response = _rpc_err(req_id, -32602, str(exc))
+            response["error"]["data"] = exc.details
+            return response
         except KeyError as exc:
             return _rpc_err(req_id, -32602, str(exc))
         except Exception as exc:

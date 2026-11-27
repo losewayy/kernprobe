@@ -11,6 +11,8 @@ from typing import Any
 
 import torch
 
+from kernprobe.device import normalize_device_uuid
+
 
 @dataclass
 class ClockTempSample:
@@ -39,14 +41,15 @@ class NvmlSampler:
     NVML_CLOCK_MEM = 2
     NVML_TEMPERATURE_GPU = 0
 
-    def __init__(self, device_index: int = 0) -> None:
+    def __init__(self, device_index: int | None = 0) -> None:
         self.device_index = device_index
         self._lib: ctypes.CDLL | None = None
         self._handle = ctypes.c_void_p()
         self.available = False
         self.driver_version: str | None = None
         self.gpu_name: str | None = None
-        self._init_nvml()
+        if device_index is not None:
+            self._init_nvml(device_index)
 
     def _load_library(self) -> ctypes.CDLL | None:
         if os.name == "nt":
@@ -73,7 +76,7 @@ class NvmlSampler:
                     continue
         return None
 
-    def _init_nvml(self) -> None:
+    def _init_nvml(self, device_index: int) -> None:
         lib = self._load_library()
         if lib is None:
             return
@@ -86,7 +89,7 @@ class NvmlSampler:
                 self.driver_version = drv_buf.value.decode("utf-8", errors="replace")
 
             handle = ctypes.c_void_p()
-            rc = lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(self.device_index), ctypes.byref(handle))
+            rc = lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(device_index), ctypes.byref(handle))
             if rc != 0:
                 return
             self._handle = handle
@@ -163,7 +166,7 @@ def get_device_l2_bytes(device_index: int = 0) -> int:
     return int(getattr(props, "L2_cache_size", 0))
 
 
-def collect_hardware_info(device_index: int = 0) -> dict[str, Any]:
+def collect_hardware_info(device_index: int | None = 0) -> dict[str, Any]:
     """Collect host, CUDA/CPU device, and NVML telemetry metadata matching bench_report.v1."""
     host: dict[str, Any] = {
         "os": f"{platform.system()} {platform.release()}",
@@ -175,8 +178,9 @@ def collect_hardware_info(device_index: int = 0) -> dict[str, Any]:
     devices: list[dict[str, Any]] = []
     nvml = NvmlSampler(device_index=device_index)
     try:
-        if torch.cuda.is_available():
+        if device_index is not None and torch.cuda.is_available():
             props = torch.cuda.get_device_properties(device_index)
+            device_uuid = normalize_device_uuid(getattr(props, "uuid", None))
             devices.append(
                 {
                     "index": device_index,
@@ -189,6 +193,7 @@ def collect_hardware_info(device_index: int = 0) -> dict[str, Any]:
                     "l2_cache_bytes": int(getattr(props, "L2_cache_size", 0)),
                     "vram_total_mb": round(props.total_memory / (1024 * 1024), 2),
                     "sm_count": int(props.multi_processor_count),
+                    **({"device_uuid": device_uuid} if device_uuid else {}),
                 }
             )
         devices.append(

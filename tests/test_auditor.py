@@ -87,6 +87,7 @@ class TestAuditor(unittest.TestCase):
                     str(out_json),
                 ],
                 capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 text=True,
                 encoding="utf-8",
                 env=env,

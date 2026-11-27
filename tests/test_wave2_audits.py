@@ -187,13 +187,16 @@ class TestWave2Audits(unittest.TestCase):
                 kv_type = cmd[cmd.index("--kv-type") + 1]
                 prompt = payload["prompt"]
                 length = len(prompt.split())
-                prompts[kv_type, length] = prompt
-                failed = kv_type == "q8_0" and length == 32768
+                actual = length - 37
+                if payload["max_tokens"] == 0:
+                    return {"usage": {"prompt_tokens": actual}}
+                prompts[kv_type, actual] = prompt
+                failed = kv_type == "q8_0" and actual == 32768
                 kwargs["stdout"].write(
-                    f"prompt_tokens={length} prefilled_tokens={length} cached_tokens=0 prefill_ms=0.0001\r\n".encode()
+                    f"prompt_tokens={actual} prefilled_tokens={actual} cached_tokens=0 prefill_ms=0.0001\r\n".encode()
                 )
                 return {"choices": [{"text": "135791" if failed else "135790"}],
-                        "usage": {"prompt_tokens": length, "completion_tokens": 4}}
+                        "usage": {"prompt_tokens": actual, "completion_tokens": 4}}
 
             with (
                 patch("kernprobe.engine_audit.subprocess.Popen") as popen,
@@ -213,12 +216,12 @@ class TestWave2Audits(unittest.TestCase):
                     "--kv-types", "f16,q8_0", "--max-seq", "40000", "--profile", str(profile), "--seed", "7",
                     "--passkey", "135790", "--out", str(out), "--md", str(md),
                 ]), 1)
-                self.assertEqual(proc.kill.call_count, 2)
-            self.assertEqual(len(launches), 2)
-            for (cmd, kwargs), kv_type in zip(launches, ("f16", "q8_0")):
+                self.assertEqual(proc.kill.call_count, 3)
+            self.assertEqual(len(launches), 3)
+            for (cmd, kwargs), (kv_type, capacity) in zip(launches, (("f16", "1"), ("f16", "40000"), ("q8_0", "40000"))):
                 self.assertEqual(cmd[1], "serve")
                 self.assertEqual(kwargs["creationflags"], NO_WINDOW)
-                self.assertEqual(cmd[cmd.index("--max-seq") + 1], "40000")
+                self.assertEqual(cmd[cmd.index("--max-seq") + 1], capacity)
                 self.assertEqual(cmd[cmd.index("--profile") + 1], str(profile))
                 self.assertEqual(cmd[cmd.index("--kv-type") + 1], kv_type)
             for length in (8192, 32768):
@@ -228,11 +231,71 @@ class TestWave2Audits(unittest.TestCase):
             self.assertEqual([(row["length"], row["kv_type"], row["passed"]) for row in result["runs"]], [
                 (8192, "f16", True), (8192, "q8_0", True), (32768, "f16", True), (32768, "q8_0", False),
             ])
+            for row in result["runs"]:
+                self.assertEqual(row["target_tokens"] + 37, row["prompt_words"])
+                self.assertEqual(row["actual_tokens"], row["target_tokens"])
+                self.assertEqual(row["max_seq"], 40000)
             report = md.read_text(encoding="utf-8")
             self.assertIn("Prefill tok/s", report)
             self.assertIn("Estimated decode tok/s", report)
             self.assertIn("PASS", report)
             self.assertIn("**FAIL**", report)
+
+    def test_longctx_uses_engine_token_count_to_resize_or_fail_at_explicit_capacity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fusionrt, model, out = [tmp_path / name for name in ("fusionrt.exe", "test.gguf", "audit.json")]
+            fusionrt.touch()
+            model.touch()
+            args = [
+                "longctx-audit", "--fusionrt", str(fusionrt), "--model", str(model),
+                "--lengths", "100", "--kv-types", "f16", "--steps", "16", "--passkey", "135790", "--out", str(out),
+            ]
+
+            for fixed, actual, expected_launches in [(None, 160, [1, 176]), (116, 160, [1]),
+                                                     (170, 160, [1]), (None, 80, [1])]:
+                with (
+                    self.subTest(fixed=fixed, actual=actual),
+                    patch("kernprobe.engine_audit.subprocess.Popen") as popen,
+                    patch("kernprobe.engine_audit.http.client.HTTPConnection") as connection,
+                ):
+                    proc = popen.return_value
+                    proc.__enter__.return_value = proc
+                    proc.poll.return_value = None
+                    launches = []
+
+                    def launch(command, **kwargs):
+                        capacity = int(command[command.index("--max-seq") + 1])
+                        launches.append((capacity, kwargs["stdout"]))
+                        return proc
+
+                    def request(method, route, *request_args):
+                        capacity, log = launches[-1]
+                        status = 200
+                        if route == "/health":
+                            body = {"status": "ok", "max_seq": capacity}
+                        elif actual >= capacity:
+                            status = 400
+                            body = {"error": {"message": f"Prompt ({actual} tokens) exceeds model context ({capacity})"}}
+                        else:
+                            log.write(b"prompt_tokens=160 prefilled_tokens=160 cached_tokens=0 prefill_ms=0.1\n")
+                            body = {"usage": {"prompt_tokens": 160, "completion_tokens": 4},
+                                    "choices": [{"text": "135790"}]}
+                        response = connection.return_value.getresponse.return_value
+                        response.status = status
+                        response.read.return_value = json.dumps(body)
+
+                    popen.side_effect = launch
+                    connection.return_value.request.side_effect = request
+                    expected_pass = fixed is None and actual >= 100
+                    self.assertEqual(main(args if fixed is None else [*args, "--max-seq", str(fixed)]), int(not expected_pass))
+                    self.assertEqual([capacity for capacity, _ in launches], expected_launches)
+                    row = json.loads(out.read_text(encoding="utf-8"))["runs"][0]
+                    self.assertEqual((row["target_tokens"], row["actual_tokens"]), (100, actual))
+                    self.assertEqual(row["max_seq"], fixed if fixed is not None else actual + 16)
+                    self.assertEqual(row["passed"], expected_pass)
+                    if actual < 100:
+                        self.assertIn("fell short of tier", row["error"])
 
 
 if __name__ == "__main__":

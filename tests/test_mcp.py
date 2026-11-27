@@ -35,6 +35,7 @@ class TestMcpServer(unittest.TestCase):
             [sys.executable, "-m", "kernprobe", "mcp"],
             input=stdin_payload,
             capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             text=True,
             encoding="utf-8",
             env=env,

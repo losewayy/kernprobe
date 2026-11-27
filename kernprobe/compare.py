@@ -5,6 +5,9 @@ from __future__ import annotations
 import math
 from typing import Any, Sequence
 
+from kernprobe.device import normalize_device_uuid
+from kernprobe.schema import has_valid_timing
+
 
 def _to_us(value: float, unit: str) -> float:
     if unit == "us":
@@ -86,11 +89,38 @@ def _summary_mann_whitney_approx(
     }
 
 
+def _workload_contract(report: dict, entry: dict) -> dict:
+    backend = entry.get("backend")
+    physical_backend = "cuda" if backend in ("pytorch", "triton") else backend
+    methodology = report.get("methodology", {})
+    resolved = methodology.get("resolved_backend", physical_backend)
+    index = entry.get("device_index")
+    devices = [
+        device for device in report.get("hardware", {}).get("devices", [])
+        if device.get("backend") == resolved and (index is None or device.get("index") == index)
+    ]
+    device = devices[0] if len(devices) == 1 else {}
+    if resolved == "cpu":
+        identity = device.get("name") or report.get("hardware", {}).get("host", {}).get("cpu_model")
+    else:
+        identity = normalize_device_uuid(device.get("device_uuid"))
+    return {
+        "name": entry.get("name"),
+        "shape": entry.get("shape"),
+        "dtype": entry.get("dtype"),
+        "backend": backend,
+        "resolved_backend": resolved,
+        "device_identity": identity,
+    }
+
+
 def compare_reports(
     base_report: dict[str, Any],
     target_report: dict[str, Any],
     regression_threshold_pct: float = 5.0,
     alpha: float = 0.05,
+    *,
+    strict_contract: bool = False,
 ) -> dict[str, Any]:
     """Compare two bench_report.v1.json dicts across matching benchmark IDs."""
     base_map: dict[str, dict[str, Any]] = {
@@ -102,12 +132,15 @@ def compare_reports(
 
     common_ids = [bid for bid in target_map if bid in base_map]
     only_base = [bid for bid in base_map if bid not in target_map]
+    missing_expected = [bid for bid in only_base if base_map[bid].get("status") not in ("skip", "skipped")]
     only_target = [bid for bid in target_map if bid not in base_map]
 
     comparisons: list[dict[str, Any]] = []
     regressions = 0
     improvements = 0
     unchanged = 0
+    comparable = 0
+    incomparable_ids: list[str] = []
 
     for bid in common_ids:
         b_entry = base_map[bid]
@@ -125,6 +158,21 @@ def compare_reports(
             "target_status": t_entry.get("status"),
         }
 
+        if b_entry.get("status") not in ("skip", "skipped"):
+            base_contract = _workload_contract(base_report, b_entry)
+            target_contract = _workload_contract(target_report, t_entry)
+            mismatches = {}
+            for field, base_value in base_contract.items():
+                target_value = target_contract[field]
+                missing = base_value in (None, "") or target_value in (None, "")
+                if (strict_contract and missing) or (not missing and base_value != target_value):
+                    mismatches[field] = {"base": base_value, "target": target_value}
+            if mismatches:
+                entry_res.update(verdict="incomparable", contract_mismatches=mismatches)
+                incomparable_ids.append(bid)
+                comparisons.append(entry_res)
+                continue
+
         # Check numerical regression if audit blocks exist
         b_aud = b_entry.get("numerical_audit")
         t_aud = t_entry.get("numerical_audit")
@@ -139,7 +187,15 @@ def compare_reports(
                 "target_rel_l2": t_aud.get("rel_l2"),
             }
 
-        if b_tim and t_tim:
+        base_passed = b_entry.get("status") == "pass"
+        target_passed = t_entry.get("status") == "pass"
+        base_timed = has_valid_timing(b_entry)
+        target_timed = has_valid_timing(t_entry)
+        lost_result = base_passed and (
+            not target_passed or (base_timed and not target_timed) or (b_aud and not t_aud)
+        )
+        if base_passed and target_passed and base_timed and target_timed:
+            comparable += 1
             b_unit = b_tim["unit"]
             t_unit = t_tim["unit"]
             b_med = _to_us(b_tim["median"], b_unit)
@@ -175,7 +231,7 @@ def compare_reports(
             speedup = (b_med / t_med) if t_med > 0.0 else 1.0
             significant = (not ci_overlap) or (stat["p_value"] < alpha)
 
-            if num_regression or (delta_pct > regression_threshold_pct and significant):
+            if num_regression or lost_result or (delta_pct > regression_threshold_pct and significant):
                 verdict = "regression"
                 regressions += 1
             elif delta_pct < -regression_threshold_pct and significant:
@@ -207,7 +263,9 @@ def compare_reports(
             if "u_stat" in stat:
                 entry_res["u_stat"] = stat["u_stat"]
         else:
-            if num_regression or (b_entry.get("status") == "pass" and t_entry.get("status") == "fail"):
+            if base_passed and b_aud and b_aud.get("passed") is True and t_aud and isinstance(t_aud.get("passed"), bool):
+                comparable += 1
+            if num_regression or lost_result:
                 verdict = "regression"
                 regressions += 1
             else:
@@ -223,6 +281,9 @@ def compare_reports(
         "alpha": alpha,
         "summary": {
             "matched_count": len(common_ids),
+            "comparable_count": comparable,
+            "incomparable_count": len(incomparable_ids),
+            "missing_expected_count": len(missing_expected),
             "only_in_base": len(only_base),
             "only_in_target": len(only_target),
             "improvements": improvements,
@@ -231,6 +292,8 @@ def compare_reports(
             "has_regression": regressions > 0,
         },
         "only_base_ids": only_base,
+        "missing_expected_ids": missing_expected,
+        "incomparable_ids": incomparable_ids,
         "only_target_ids": only_target,
         "comparisons": comparisons,
     }
@@ -252,6 +315,15 @@ def format_compare_markdown(result: dict[str, Any]) -> str:
         "| ID | Backend | Base (us) | Target (us) | Delta % | Speedup | CI Overlap | p-value | Verdict |",
         "|---|---|---:|---:|---:|---:|:---:|---:|---|",
     ]
+    if not s["comparable_count"]:
+        lines[3:3] = ["- No comparable measurements or numerical audit results."]
+    if result["missing_expected_ids"]:
+        missing = ", ".join(f"`{bid}`" for bid in result["missing_expected_ids"])
+        lines[3:3] = [f"- Missing expected baseline benchmarks: {missing}"]
+    for comparison in result["comparisons"]:
+        if comparison.get("contract_mismatches"):
+            fields = ", ".join(comparison["contract_mismatches"])
+            lines[3:3] = [f"- Incomparable benchmark `{comparison['id']}` ({fields})."]
     for c in result["comparisons"]:
         b_us = f"{c['base_median_us']:.3f}" if "base_median_us" in c else "-"
         t_us = f"{c['target_median_us']:.3f}" if "target_median_us" in c else "-"

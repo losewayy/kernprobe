@@ -26,7 +26,7 @@ from kernprobe.engine_audit import parse_fusionrt_run_output, parse_llama_timing
 from kernprobe.roofline import attribute_ops_roofline, extract_hardware_ceilings
 from kernprobe.schema import read_json_object, utc_now_iso, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
-from kernprobe.suite import inferpeak_suite_command, prepare_suite_outputs, run_suite_ops_trace
+from kernprobe.suite import run_suite_stages
 from kernprobe.telemetry import collect_hardware_info
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
@@ -56,7 +56,7 @@ class UiConfig:
     fusionrt_exe: Path | None = None
     llama_completion_exe: Path | None = None
     llama_bench_exe: Path | None = None
-    device_index: int = 0
+    device_index: int | None = None
 
 
 def build_ui_config(
@@ -64,7 +64,7 @@ def build_ui_config(
     inferpeak: str | None = None,
     fusionrt: str | None = None,
     llama_dir: str | None = None,
-    device_index: int = 0,
+    device_index: int | None = None,
 ) -> UiConfig:
     repo_root = Path(__file__).resolve().parents[1]
     sibling_root = repo_root.parent
@@ -296,7 +296,7 @@ class UiState:
     def snapshot_state(self) -> dict[str, Any]:
         ip_data, ip_errs = _read_json_if_valid(self.cfg.data_dir / "inferpeak.json")
         fr_data, fr_errs = _read_json_if_valid(self.cfg.data_dir / "fusionrt_bench.json")
-        hw = collect_hardware_info(self.cfg.device_index)
+        hw = collect_hardware_info(self.cfg.device_index or 0)
         models = discover_public_models(self.cfg.data_dir)
 
         with self._lock:
@@ -377,44 +377,18 @@ class UiState:
             return self._run_suite(quick, include_selftest)
 
     def _run_suite(self, quick: bool, include_selftest: bool) -> dict[str, Any]:
-        self.cfg.data_dir.mkdir(parents=True, exist_ok=True)
-        out: dict[str, Any] = {}
-        if include_selftest:
-            st = run_fault_injection_suite(include_triton=True, include_vulkan=True)
+        result, errors = run_suite_stages(
+            self.cfg.data_dir, self.cfg.inferpeak_exe, self.cfg.fusionrt_exe,
+            quick=quick, include_selftest=include_selftest, device_index=self.cfg.device_index,
+        )
+        if "selftest" in result:
+            st = result["selftest"]
             with self._lock:
                 self._last_selftest = st
-            out["selftest"] = {"passed": st["passed"], "total": st["total"], "all_passed": st["all_passed"]}
-
-        prepare_suite_outputs(self.cfg.data_dir, inferpeak=bool(self.cfg.inferpeak_exe), fusionrt=bool(self.cfg.fusionrt_exe))
-        profile = self.cfg.data_dir / "device_profile.json"
-        if self.cfg.inferpeak_exe:
-            ip_json = self.cfg.data_dir / "inferpeak.json"
-            cmd = inferpeak_suite_command(self.cfg.inferpeak_exe, self.cfg.data_dir, quick)
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
-            if proc.returncode != 0:
-                profile.unlink(missing_ok=True)
-                raise RuntimeError(f"inferpeak failed ({proc.returncode}): {proc.stderr or proc.stdout[-400:]}")
-            if not profile.is_file():
-                raise RuntimeError(f"inferpeak did not write {profile.name}")
-            out["inferpeak_cases"] = len((json.loads(ip_json.read_text(encoding="utf-8"))).get("benchmarks", []))
-
-        if self.cfg.fusionrt_exe:
-            fr_json = self.cfg.data_dir / "fusionrt_bench.json"
-            proc = subprocess.run(
-                [str(self.cfg.fusionrt_exe), "bench", "--suite", "all", "--output", str(fr_json)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=240,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"fusionrt bench failed ({proc.returncode}): {proc.stderr or proc.stdout[-400:]}")
-            out["fusionrt_cases"] = len((json.loads(fr_json.read_text(encoding="utf-8"))).get("benchmarks", []))
-            if self.cfg.inferpeak_exe:
-                trace = run_suite_ops_trace(self.cfg.fusionrt_exe, self.cfg.data_dir)
-                out["ops_trace"] = trace.name if trace else None
-        return out
+            result["selftest"] = {key: st[key] for key in ("passed", "total", "all_passed")}
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        return result
 
     def run_selftest_sync(self) -> dict[str, Any]:
         st = run_fault_injection_suite(include_triton=True, include_vulkan=True)
@@ -464,7 +438,7 @@ class UiState:
             fr_cmd.append("--ignore-eos")
 
         t0 = time.perf_counter()
-        fr_proc = subprocess.run(fr_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+        fr_proc = subprocess.run(fr_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         fr_wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if fr_proc.returncode != 0:
             raise RuntimeError(f"fusionrt failed ({fr_proc.returncode}): {fr_proc.stderr or fr_proc.stdout}")
@@ -505,7 +479,7 @@ class UiState:
                 "1",
             ]
             t1 = time.perf_counter()
-            lc_proc = subprocess.run(lc_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+            lc_proc = subprocess.run(lc_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             lc_wall_ms = round((time.perf_counter() - t1) * 1000.0, 1)
             if lc_proc.returncode == 0:
                 llama_metrics = parse_llama_timings(lc_proc.stderr)
@@ -555,6 +529,7 @@ class UiState:
                 "--pp", prompt_toks, "--tg", decode_toks, "--reps", reps, "--graph", *profile_args,
             ],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"fusionrt bench-model failed ({proc.returncode}): {proc.stderr or proc.stdout[-400:]}")
@@ -574,6 +549,7 @@ class UiState:
                 [str(self.cfg.llama_bench_exe), "-m", model_path, "-ngl", "99",
                  "-p", prompt_toks, "-n", decode_toks, "-r", reps],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             lb = parse_llama_bench_output(lb_proc.stdout) if lb_proc.returncode == 0 else {}
             if pp in lb and tg in lb:
@@ -605,7 +581,7 @@ class UiState:
                 decode_toks,
                 "--ignore-eos",
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             if proc.returncode != 0:
                 continue
             parsed = parse_fusionrt_run_output(proc.stdout)

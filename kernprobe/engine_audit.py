@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any
@@ -346,7 +347,7 @@ def format_engine_diff_markdown(result: dict) -> str:
 
 
 def build_passkey_prompt(length: int, *, seed: int = 42, passkey: str | None = None) -> tuple[str, str]:
-    """Place a deterministic passkey halfway through an approximate token budget."""
+    """Place a deterministic passkey halfway through a word-based prompt estimate."""
     if type(length) is not int or length < 1:
         raise ValueError("Prompt length must be a positive integer")
     if passkey is None:
@@ -358,10 +359,17 @@ def build_passkey_prompt(length: int, *, seed: int = 42, passkey: str | None = N
     question = "What is the passkey? Answer with only the passkey.\nAnswer:"
     count = max(0, length - len(f"{intro} {needle} {question}".split()))
     words = "river road tree bird lamp book stone grass cloud field rain hill wind leaf sea sun".split()
-    filler = random.Random(f"{seed}:{length}").choices(words, k=count)
+    filler = random.Random(f"{seed}:passkey-filler").choices(words, k=count)
     midpoint = count // 2
     prompt = "\n".join((intro, " ".join(filler[:midpoint]), needle, " ".join(filler[midpoint:]), question))
     return prompt, passkey
+
+
+class _PromptContextError(RuntimeError):
+    def __init__(self, actual_tokens: int, max_seq: int, detail: str):
+        super().__init__(detail)
+        self.actual_tokens = actual_tokens
+        self.max_seq = max_seq
 
 
 def _request_fusionrt(port: int, route: str, timeout: float, payload: dict | None = None) -> dict:
@@ -375,13 +383,17 @@ def _request_fusionrt(port: int, route: str, timeout: float, payload: dict | Non
         result = json.load(response)
         if response.status != 200:
             detail = result.get("error", {}).get("message", response.reason)
+            if response.status == 400:
+                match = re.fullmatch(r"Prompt \((\d+) tokens\) exceeds model context \((\d+)\)", detail)
+                if match:
+                    raise _PromptContextError(int(match[1]), int(match[2]), detail)
             raise RuntimeError(f"fusionrt HTTP {response.status}: {detail}")
         return result
     finally:
         connection.close()
 
 
-def _wait_for_fusionrt(proc: subprocess.Popen, port: int, log: Any) -> None:
+def _wait_for_fusionrt(proc: subprocess.Popen, port: int, log: Any) -> dict:
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -389,8 +401,9 @@ def _wait_for_fusionrt(proc: subprocess.Popen, port: int, log: Any) -> None:
             detail = log.read().decode("utf-8", errors="replace").strip()[-2000:]
             raise RuntimeError(f"fusionrt serve exited with {proc.returncode}: {detail}")
         try:
-            if _request_fusionrt(port, "/health", 1)["status"] == "ok":
-                return
+            health = _request_fusionrt(port, "/health", 1)
+            if health.get("status") == "ok":
+                return health
         except (OSError, http.client.HTTPException):
             time.sleep(0.1)
     raise TimeoutError("fusionrt did not become ready")
@@ -419,6 +432,67 @@ def _passkey_result(response: dict, log_text: str, elapsed_ms: float, passkey: s
     }
 
 
+@contextmanager
+def _serve_longctx(engine: str, model: Path, options: list[str]):
+    with socket.socket() as local_socket:
+        local_socket.bind(("127.0.0.1", 0))
+        port = local_socket.getsockname()[1]
+    command = [engine, "serve", "--model", str(model), "--host", "127.0.0.1", "--port", str(port), *options]
+    with tempfile.TemporaryFile() as log, subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=_creationflags(),
+    ) as proc:
+        try:
+            yield port, log, _wait_for_fusionrt(proc, port, log)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def _prompt_token_count(response: dict) -> int:
+    actual = response["usage"]["prompt_tokens"]
+    if type(actual) is not int or actual < 1:
+        raise ValueError("fusionrt reported an invalid prompt token count")
+    return actual
+
+
+def _calibrate_passkey(port: int, target: int, seed: int, passkey: str) -> tuple[str, int]:
+    lower, upper = 0, None
+    words = target
+    best = None
+    for _ in range(12):
+        prompt, _ = build_passkey_prompt(words, seed=seed, passkey=passkey)
+        try:
+            response = _request_fusionrt(port, "/v1/completions", 900, {
+                "prompt": prompt, "max_tokens": 0, "temperature": 0,
+            })
+            actual = _prompt_token_count(response)
+        except _PromptContextError as exc:
+            actual = exc.actual_tokens
+
+        if actual < 1:
+            raise ValueError("fusionrt reported an invalid prompt token count")
+        if actual == target:
+            return prompt, actual
+        # Prefer the closest prompt reaching the tier. Keep the best short prompt for diagnostics.
+        score = (actual < target, abs(actual - target))
+        if best is None or score < best[0]:
+            best = (score, prompt, actual)
+        if actual < target:
+            lower = words
+        else:
+            upper = words
+        estimate = max(1, round(words * target / actual))
+        if upper is None:
+            words = max(lower + 1, estimate)
+        elif upper - lower > 1:
+            words = min(upper - 1, max(lower + 1, estimate))
+            if words in (lower + 1, upper - 1) and upper - lower > 2:
+                words = (lower + upper) // 2
+        else:
+            break
+    return best[1], best[2]
+
+
 def run_longctx_audit(
     *,
     fusionrt: str | Path,
@@ -431,49 +505,87 @@ def run_longctx_audit(
     passkey: str | None = None,
     steps: int = 16,
 ) -> dict:
-    """Measure exact passkey retrieval for each context length and KV dtype."""
+    """Calibrate prompts once, then measure each KV dtype with identical inputs and capacity."""
     if not lengths or not kv_types or type(steps) is not int or steps < 1:
         raise ValueError("Provide lengths, KV types and positive integer steps")
-    prompts = [(length, *build_passkey_prompt(length, seed=seed, passkey=passkey)) for length in lengths]
-    largest = max(lengths)
-    context = max_seq if max_seq is not None else largest + max(64, largest // 20) + steps
-    variants = [(kv_type, _fusionrt_options(kv_type, context, profile)) for kv_type in kv_types]
+    if any(type(length) is not int or length < 1 for length in lengths):
+        raise ValueError("Prompt length must be a positive integer")
+    _, key = build_passkey_prompt(1, seed=seed, passkey=passkey)
+    for kv_type in kv_types:
+        _fusionrt_options(kv_type, max_seq, profile)
     model_path = _model_path(model)
     engine = _executable(fusionrt)
-    rows = []
-    for kv_type, options in variants:
-        with socket.socket() as local_socket:
-            local_socket.bind(("127.0.0.1", 0))
-            port = local_socket.getsockname()[1]
-        command = [engine, "serve", "--model", str(model_path), "--host", "127.0.0.1", "--port", str(port), *options]
-        # Use HTTP for prompts larger than Windows' command-line limit.
-        with tempfile.TemporaryFile() as log, subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=_creationflags(),
-        ) as proc:
-            try:
+    engine_errors = (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError, TypeError, IndexError)
+    prompts: dict[int, tuple[str, int]] = {}
+    calibration_errors: dict[int, str] = {}
+    try:
+        # An over-capacity response includes the exact token count before running any model kernels.
+        with _serve_longctx(engine, model_path, _fusionrt_options(kv_types[0], 1, profile)) as (port, _, _):
+            for target in sorted(set(lengths)):
                 try:
-                    _wait_for_fusionrt(proc, port, log)
-                except (OSError, RuntimeError) as exc:
-                    rows.extend({
-                        "length": length, "kv_type": kv_type, "passkey": key, "passed": False, "error": str(exc),
-                    } for length, _, key in prompts)
-                    continue
-                for length, prompt, key in prompts:
-                    row = {"length": length, "kv_type": kv_type, "passkey": key}
-                    rows.append(row)
+                    prompts[target] = _calibrate_passkey(port, target, seed, key)
+                except engine_errors as exc:
+                    calibration_errors[target] = str(exc)
+    except engine_errors as exc:
+        calibration_errors.update((target, str(exc)) for target in lengths if target not in prompts)
+
+    context = max_seq if max_seq is not None else max((actual for _, actual in prompts.values()), default=max(lengths)) + steps
+    rows = []
+    for kv_type in kv_types:
+        pending = []
+        for target in lengths:
+            prompt, actual = prompts.get(target, ("", None))
+            row = {
+                "length": target, "target_tokens": target, "actual_tokens": actual,
+                "prompt_words": len(prompt.split()), "kv_type": kv_type, "passkey": key,
+                "max_seq": context, "passed": False,
+            }
+            rows.append(row)
+            if target in calibration_errors:
+                row["error"] = f"Prompt calibration failed: {calibration_errors[target]}"
+            elif actual < target:
+                row["error"] = f"Calibrated prompt fell short of tier ({actual} < {target} tokens)"
+            elif actual + steps > context:
+                row["error"] = f"Prompt needs {actual + steps} tokens including generation, context is {context}"
+            else:
+                pending.append((prompt, row))
+        if not pending:
+            continue
+
+        try:
+            with _serve_longctx(engine, model_path, _fusionrt_options(kv_type, context, profile)) as (port, log, health):
+                effective_context = health.get("max_seq", context)
+                if effective_context != context:
+                    for _, row in pending:
+                        row["max_seq"] = effective_context
+                    raise ValueError(f"Engine context {effective_context} differs from the common capacity {context}")
+                for prompt, row in pending:
+                    log.seek(0, os.SEEK_END)
+                    log_start = log.tell()
                     start = time.monotonic()
                     try:
                         response = _request_fusionrt(port, "/v1/completions", 900, {
                             "prompt": prompt, "max_tokens": steps, "temperature": 0,
                         })
                         elapsed_ms = (time.monotonic() - start) * 1000
-                        log.seek(0)
-                        row.update(_passkey_result(response, log.read().decode("utf-8", errors="replace"), elapsed_ms, key))
-                    except (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError, TypeError, IndexError) as exc:
-                        row.update(passed=False, error=str(exc))
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+                        actual = _prompt_token_count(response)
+                        calibrated = row["actual_tokens"]
+                        row["actual_tokens"] = actual
+                        if actual != calibrated:
+                            raise ValueError(f"Engine counted {actual} prompt tokens after calibration measured {calibrated}")
+                        log.seek(log_start)
+                        row.update(_passkey_result(
+                            response, log.read().decode("utf-8", errors="replace"), elapsed_ms, key,
+                        ))
+                    except _PromptContextError as exc:
+                        row.update(actual_tokens=exc.actual_tokens, max_seq=exc.max_seq, error=str(exc))
+                    except engine_errors as exc:
+                        row["error"] = str(exc)
+        except engine_errors as exc:
+            for _, row in pending:
+                if not row["passed"] and "error" not in row:
+                    row["error"] = str(exc)
+
     rows.sort(key=lambda row: lengths.index(row["length"]))
     return {
         "model": model_path.name, "max_seq": context, "seed": seed, "steps": steps,
@@ -489,10 +601,10 @@ def format_longctx_audit_markdown(result: dict) -> str:
 
     lines = [
         "# Long-context passkey audit", "",
-        f"Model {result['model']}, context limit {result['max_seq']:,} tokens, seed {result['seed']}.",
+        f"Model {result['model']}, requested context capacity {result['max_seq']:,} tokens, seed {result['seed']}.",
         result["decode_estimate"], "",
-        "| Target tokens | Prompt tokens | KV type | Prefill tok/s | Estimated decode tok/s | Verdict |",
-        "| ---: | ---: | --- | ---: | ---: | --- |",
+        "| Target tokens | Actual tokens | Prompt words | KV type | Prefill tok/s | Estimated decode tok/s | Verdict |",
+        "| ---: | ---: | ---: | --- | ---: | ---: | --- |",
     ]
     for row in result["runs"]:
         verdict = "PASS" if row["passed"] else "**FAIL**"
@@ -501,7 +613,8 @@ def format_longctx_audit_markdown(result: dict) -> str:
             clean_detail = " ".join(detail.split()).replace("|", "\\|")
             verdict += f" ({clean_detail})"
         lines.append(
-            f"| {row['length']:,} | {row.get('prompt_toks', '—')} | {row['kv_type']} | "
+            f"| {row['target_tokens']:,} | {row['actual_tokens'] if row['actual_tokens'] is not None else '—'} | "
+            f"{row['prompt_words']:,} | {row['kv_type']} | "
             f"{value(row, 'prefill_tok/s')} | {value(row, 'decode_tok/s')} | {verdict} |"
         )
     return "\n".join(lines) + "\n"

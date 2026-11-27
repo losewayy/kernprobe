@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 from pathlib import Path
 from typing import Any
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "bench_report.v1.json"
+
+
+def has_valid_timing(entry: dict[str, Any]) -> bool:
+    timing = entry.get("timing")
+    if not isinstance(timing, dict):
+        return False
+    count, median = timing.get("samples_count"), timing.get("median")
+    return _is_int(count) and count > 0 and _is_num(median) and math.isfinite(median) and median > 0
 
 
 def read_json_object(path: Path | str) -> dict[str, Any]:
