@@ -10,6 +10,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -42,6 +44,31 @@ def load_callable(spec: str) -> Callable[..., Any]:
     if not callable(fn):
         raise TypeError(f"{spec!r} resolved to non-callable {type(fn).__name__}")
     return fn
+
+
+def find_native_executable(name: str | Path) -> Path | None:
+    path = Path(name)
+    if path.suffix.lower() in {".bat", ".cmd"}:
+        return None
+    if not path.is_file():
+        found = shutil.which(os.fspath(name))
+        if found is None:
+            return None
+        path = Path(found)
+    if path.suffix.lower() in {".bat", ".cmd"} or not os.access(path, os.X_OK):
+        return None
+    return path.resolve()
+
+
+def find_companion_executable(
+    name: str, explicit: str | Path | None = None, *, directory: Path | None = None,
+) -> Path | None:
+    if explicit is not None:
+        return find_native_executable(explicit)
+    filename = name + (".exe" if os.name == "nt" else "")
+    if directory is None:
+        directory = Path(__file__).resolve().parents[2] / name / "build"
+    return find_native_executable(directory / filename) or find_native_executable(name)
 
 
 def find_vcvars64() -> str | None:
@@ -98,6 +125,27 @@ def find_vcvars64() -> str | None:
     return None
 
 
+@lru_cache(maxsize=1)
+def _msvc_environment() -> dict[str, str]:
+    vcvars = find_vcvars64()
+    if not vcvars:
+        raise FileNotFoundError("Could not locate vcvars64.bat for MSVC")
+    comspec = os.environ.get("COMSPEC", "cmd.exe")
+    # cmd expands the environment value once. Compiler arguments go directly to the native process.
+    command = f'"{comspec}" /d /u /v:off /s /c ""%KERNPROBE_MSVC_INIT%" >nul && set"'
+    proc = subprocess.run(
+        command, executable=comspec, env=dict(os.environ, KERNPROBE_MSVC_INIT=vcvars),
+        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"MSVC environment setup failed ({proc.returncode})")
+    env = dict(line.split("=", 1) for line in proc.stdout.decode("utf-16-le").splitlines() if "=" in line and not line.startswith("="))
+    env.pop("KERNPROBE_MSVC_INIT", None)
+    if not all(any(key.upper() == required for key in env) for required in ("PATH", "INCLUDE", "LIB")):
+        raise RuntimeError("MSVC environment is missing PATH, INCLUDE or LIB")
+    return env
+
+
 def compile_cuda_dll(
     cu_source: Path | str,
     output_dll: Path | str,
@@ -109,37 +157,25 @@ def compile_cuda_dll(
     out = Path(output_dll).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    nvcc = shutil.which("nvcc")
+    nvcc = find_native_executable("nvcc")
     if not nvcc:
         raise FileNotFoundError("nvcc not found on PATH")
 
-    if os.name == "nt":
-        vcvars = find_vcvars64()
-        if not vcvars:
-            raise FileNotFoundError("Could not locate vcvars64.bat for MSVC + nvcc build")
-        flags_str = " ".join(extra_flags)
-        with tempfile.TemporaryDirectory(prefix="kernprobe_nvcc_") as tmpdir:
-            bat = Path(tmpdir) / "build_cuda.cmd"
-            bat.write_text(
-                f'@echo off\r\n'
-                f'call "{vcvars}" >nul || exit /b 1\r\n'
-                f'"{nvcc}" -shared -O3 -arch={arch} {flags_str} "{src}" -o "{out}"\r\n',
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                ["cmd", "/d", "/c", str(bat)],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-    else:
-        cmd = [nvcc, "-shared", "-Xcompiler", "-fPIC", "-O3", f"-arch={arch}", *extra_flags, str(src), "-o", str(out)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-
-    if proc.returncode != 0:
-        raise RuntimeError(f"nvcc compile failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
+    windows = os.name == "nt"
+    pic = [] if windows else ["-Xcompiler", "-fPIC"]
+    workspace = tempfile.TemporaryDirectory(dir=out.parent) if windows else nullcontext()
+    with workspace as build_dir:
+        # nvcc uses the output basename in an internal MSVC device-link define.
+        compiled = Path(build_dir) / "kernel.dll" if build_dir is not None else out
+        proc = subprocess.run(
+            [str(nvcc), "-shared", *pic, "-O3", f"-arch={arch}", *extra_flags, str(src), "-o", str(compiled)],
+            env=_msvc_environment() if windows else None, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", creationflags=subprocess.CREATE_NO_WINDOW if windows else 0,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"nvcc compile failed ({proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
+        if windows:
+            compiled.replace(out)
     return out
 
 
@@ -155,7 +191,7 @@ def compile_vulkan_probe(
     out.parent.mkdir(parents=True, exist_ok=True)
     spv_out = out.with_suffix(".spv")
 
-    glslc = shutil.which("glslc")
+    glslc = find_native_executable("glslc")
     if not glslc:
         raise FileNotFoundError("glslc not found on PATH")
     vk_sdk = os.environ.get("VULKAN_SDK")
@@ -163,35 +199,25 @@ def compile_vulkan_probe(
         raise FileNotFoundError("VULKAN_SDK environment variable is not set")
 
     shader_proc = subprocess.run(
-        [glslc, str(comp), "-o", str(spv_out)], capture_output=True, text=True, encoding="utf-8", errors="replace",
+        [str(glslc), str(comp), "-o", str(spv_out)], capture_output=True, text=True, encoding="utf-8", errors="replace",
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     if shader_proc.returncode != 0:
         raise RuntimeError(f"glslc failed:\n{shader_proc.stdout}\n{shader_proc.stderr}")
 
     if os.name == "nt":
-        vcvars = find_vcvars64()
-        if not vcvars:
-            raise FileNotFoundError("Could not locate vcvars64.bat for MSVC build")
+        env = _msvc_environment()
+        host_path = next(value for key, value in env.items() if key.upper() == "PATH")
+        cl = shutil.which("cl.exe", path=host_path)
+        if not cl:
+            raise FileNotFoundError("cl.exe not found in the initialized MSVC environment")
         inc = Path(vk_sdk) / "Include"
         lib = Path(vk_sdk) / "Lib" / "vulkan-1.lib"
-        with tempfile.TemporaryDirectory(prefix="kernprobe_vk_") as tmpdir:
-            bat = Path(tmpdir) / "build_vulkan.cmd"
-            bat.write_text(
-                f'@echo off\r\n'
-                f'call "{vcvars}" >nul || exit /b 1\r\n'
-                f'cl /nologo /std:c++20 /O2 /EHsc /I"{inc}" "{cpp}" /Fe:"{out}" /link "{lib}"\r\n',
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                ["cmd", "/d", "/c", str(bat)],
-                cwd=str(out.parent),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+        proc = subprocess.run(
+            [cl, "/nologo", "/std:c++20", "/O2", "/EHsc", f"/I{inc}", str(cpp), f"/Fe:{out}", "/link", str(lib)],
+            cwd=out.parent, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
     else:
         cxx = shutil.which("g++") or shutil.which("clang++") or "g++"
         proc = subprocess.run(

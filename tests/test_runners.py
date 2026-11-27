@@ -1,15 +1,64 @@
 """Tests for PyTorch/Triton, CUDA DLL, and External Vulkan CLI runners."""
 
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
 from kernprobe.auditor import audit_tensors
-from kernprobe.runners import CudaDllRunner, ExternalCliRunner, load_callable
+from kernprobe.runners import CudaDllRunner, ExternalCliRunner, compile_cuda_dll, find_companion_executable, load_callable
 from kernprobe.selftest.suite import ensure_cuda_faults_dll, ensure_vulkan_probe_exe
 
 
 class TestRunners(unittest.TestCase):
+    def test_discover_sibling_builds_on_both_platforms_and_reject_shims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for suffix in (".exe", "", ".cmd", ".bat"):
+                path = directory / f"companion{suffix}"
+                path.touch(mode=0o755)
+            for platform, suffix in (("nt", ".exe"), ("posix", "")):
+                with patch("kernprobe.runners.os", SimpleNamespace(
+                    name=platform, fspath=os.fspath, access=os.access, X_OK=os.X_OK,
+                )):
+                    exe = find_companion_executable("companion", directory=directory)
+                    self.assertEqual(exe.name, f"companion{suffix}")
+                    for shim in (".cmd", ".bat"):
+                        self.assertIsNone(find_companion_executable("companion", directory / f"companion{shim}"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows MSVC environment")
+    def test_nvcc_receives_flags_as_native_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            nvcc = folder / "nvcc.exe"
+            include = str(folder / "headers 100%")
+            output = folder / "test 100% result.dll"
+            env = {"INCLUDE": "headers", "LIB": "libraries", "PATH": "sdk"}
+
+            def compile_fixture(args, **kwargs):
+                compiled = Path(args[args.index("-o") + 1])
+                self.assertNotIn(" ", compiled.name)
+                compiled.touch()
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with (
+                patch("kernprobe.runners.find_native_executable", return_value=nvcc),
+                patch("kernprobe.runners._msvc_environment", return_value=env),
+                patch("kernprobe.runners.subprocess.run", side_effect=compile_fixture) as run,
+            ):
+                compile_cuda_dll(folder / "source %1.cu", output, extra_flags=["-I", include])
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[0], str(nvcc))
+            self.assertEqual(argv[argv.index("-I") + 1], include)
+            self.assertTrue(output.is_file())
+            self.assertEqual(run.call_args.kwargs["env"], env)
+            self.assertEqual(run.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+
     def test_load_callable(self) -> None:
         fn = load_callable("kernprobe.selftest.torch_faults:torch_clean_graph_safe")
         x = torch.ones((4,), dtype=torch.float32)

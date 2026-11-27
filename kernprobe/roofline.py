@@ -7,6 +7,8 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from kernprobe.device import normalize_device_uuid
+
 _CEILINGS = (
     "measured_hbm_bw_gbps", "measured_fp16_tc_tflops", "measured_int8_tc_tflops", "launch_floor_us",
 )
@@ -17,6 +19,14 @@ _FP16 = re.compile(r"\b(?:fp16|f16|bf16)\b", re.IGNORECASE | re.ASCII)
 
 def _compute_dtype(op: dict) -> str:
     kind = op["kind"].upper().replace("-", "_")
+    if kind.startswith("MOE_FFN_BLOCK"):
+        return "mixed"
+    if "GEMV" in kind.split("_"):
+        return "dp4a" if kind.endswith("_INT8") else "bandwidth"
+    if re.search(r"(?:^|_)(?:FWHT|HADAMARD)(?:_|$)", kind):
+        return "transform"
+    if "NORM" in kind or "QUANT" in kind:
+        return "bandwidth"
     # Quantized KV storage does not make the attention or recurrent math INT8.
     if kind.startswith(("GQA_ATTN_BLOCK", "GDN_RECURRENT_BLOCK")):
         return "fp16"
@@ -35,7 +45,9 @@ def _positive(value: Any) -> float | None:
     return None
 
 
-def extract_hardware_ceilings(hw_profile: dict, device_index: int = 0) -> dict[str, float | None]:
+def extract_hardware_ceilings(
+    hw_profile: dict, device_index: int = 0, backend: str | None = None,
+) -> dict[str, float | None]:
     """Resolve ceilings from a device profile or inferpeak's benchmark measurements."""
     source = {**hw_profile, **(hw_profile.get("roofline") or {}), **(hw_profile.get("calibration") or {})}
     ceilings = {key: _positive(source.get(key)) for key in _CEILINGS}
@@ -45,8 +57,8 @@ def extract_hardware_ceilings(hw_profile: dict, device_index: int = 0) -> dict[s
         row for row in hw_profile.get("benchmarks", [])
         if row.get("device_index", 0) == device_index and row.get("status", "pass") == "pass"
     ]
-    for backend in ("cuda", "vulkan"):
-        device_rows = [row for row in rows if row.get("backend") == backend]
+    for candidate in (backend,) if backend else ("cuda", "vulkan"):
+        device_rows = [row for row in rows if row.get("backend") == candidate]
         if device_rows:
             rows = device_rows
             break
@@ -70,8 +82,9 @@ def extract_hardware_ceilings(hw_profile: dict, device_index: int = 0) -> dict[s
             or suite == "cache" and shape.get("working_set_bytes", 0) >= 128 * 1024**2
         ):
             record("measured_hbm_bw_gbps", metrics.get("achieved_bandwidth_gbps"))
-        if suite == "gemm" and row.get("dtype") in {"fp16", "int8"}:
-            record(f"measured_{row['dtype']}_tc_tflops", metrics.get("achieved_tflops"))
+        dtype = row.get("dtype", "").removesuffix("_tc")
+        if suite in ("gemm", "llm") and dtype in {"fp16", "int8"} and metrics.get("compute_path") == "tensor_core":
+            record(f"measured_{dtype}_tc_tflops", metrics.get("achieved_tflops"))
         if bench_id.endswith(".launch.single"):
             timing = row.get("timing") or {}
             median, scale = _positive(timing.get("median")), _TIME_TO_US.get(timing.get("unit"))
@@ -80,9 +93,35 @@ def extract_hardware_ceilings(hw_profile: dict, device_index: int = 0) -> dict[s
     return ceilings
 
 
+def _hardware_for_trace(hw_profile: dict, trace: dict) -> tuple[int, str | None]:
+    if trace.get("backend") and hw_profile.get("backend") and trace["backend"] != hw_profile["backend"]:
+        raise ValueError("Backend mismatch between profile and operator trace")
+    backend = trace.get("backend") or hw_profile.get("backend")
+    index = trace.get("device_index", hw_profile.get("device_index", 0))
+    trace_uuid = trace.get("device_uuid")
+    profile_uuid = hw_profile.get("device_uuid")
+    if trace_uuid and profile_uuid:
+        normalized = normalize_device_uuid(trace_uuid)
+        if normalized is None or normalized != normalize_device_uuid(profile_uuid):
+            raise ValueError("Device UUID mismatch between profile and operator trace")
+    devices = hw_profile.get("hardware", {}).get("devices", [])
+    if trace_uuid and devices:
+        candidates = [d for d in devices if (backend is None or d.get("backend") == backend) and d.get("device_uuid")]
+        if candidates:
+            normalized = normalize_device_uuid(trace_uuid)
+            matches = [d for d in candidates if normalized and normalize_device_uuid(d["device_uuid"]) == normalized]
+            # CUDA and Vulkan can report the same physical GPU.
+            matches.sort(key=lambda d: (d.get("backend") != (backend or "cuda"), d.get("index") != index))
+            if not matches:
+                raise ValueError("Device UUID mismatch between benchmark report and operator trace")
+            index, backend = matches[0]["index"], matches[0]["backend"]
+    return index, backend
+
+
 def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
     """Rank summed per-op measurements and project one-op-at-a-time throughput gains."""
-    ceilings = extract_hardware_ceilings(hw_profile, ops_trace.get("device_index", 0))
+    index, backend = _hardware_for_trace(hw_profile, ops_trace)
+    ceilings = extract_hardware_ceilings(hw_profile, index, backend)
     if all(ceilings[key] is None for key in _CEILINGS):
         raise ValueError("No measured hardware ceilings found in the inferpeak input")
     bw = ceilings["measured_hbm_bw_gbps"]
@@ -97,8 +136,11 @@ def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
     launch_floor = ceilings["launch_floor_us"]
     total_ms = ops_trace.get("total_ms")
     raw_ops = ops_trace.get("ops")
-    if not isinstance(raw_ops, list) or not _positive(total_ms):
-        raise ValueError("Operator trace requires an ops array and positive total_ms")
+    if not isinstance(raw_ops, list) or not raw_ops or not _positive(total_ms):
+        raise ValueError("Operator trace requires a nonempty ops array and positive total_ms")
+    e2e_ms = ops_trace.get("e2e_ms")
+    if e2e_ms is not None and (_positive(e2e_ms) is None or e2e_ms < total_ms):
+        raise ValueError("e2e_ms must cover the full stage and be at least the trace time")
 
     ops = []
     for op in raw_ops:
@@ -108,29 +150,38 @@ def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
                 and all(math.isfinite(n) and n >= 0 for n in (byte_count, flops))):
             raise ValueError(f"Invalid calls, time or work counters for op {name!r}")
         dtype = _compute_dtype(op)
-        compute = ceilings[f"measured_{dtype}_tc_tflops"]
+        compute = ceilings.get(f"measured_{dtype}_tc_tflops")
         avg_us, achieved_bw, achieved_compute = ms * 1000 / calls, byte_count / (ms * 1e6), flops / (ms * 1e9)
         bytes_per_call = byte_count / calls
         working_set_bytes = _positive(op.get("working_set_bytes")) or bytes_per_call
-        l2_candidate = l2_cliff is not None and l2_bw is not None and working_set_bytes <= l2_cliff
+        l2_candidate = l2_cliff is not None and l2_bw is not None and 0 < working_set_bytes <= l2_cliff
         hbm_ratio = achieved_bw / bw if bw else None
+        tier_bw = l2_bw if l2_candidate else bw
+        bandwidth_util = achieved_bw / tier_bw if tier_bw else None
         intensity = flops / byte_count if byte_count else (None if flops else 0.0)
-        ridge = compute * 1000 / bw if compute and bw else None
-        if launch_floor is not None and avg_us < launch_floor * 1.5:
+        ridge = compute * 1000 / tier_bw if compute and tier_bw else None
+        bandwidth_op = dtype in ("dp4a", "bandwidth", "mixed", "transform")
+        if bandwidth_op:
+            bottleneck, utilization = ("bandwidth", bandwidth_util) if byte_count else (None, None)
+        elif launch_floor is not None and avg_us < launch_floor * 1.5:
             bottleneck, utilization = "launch", launch_floor / avg_us
         elif byte_count and (not flops or (ridge is not None and intensity < ridge)):
-            bottleneck, utilization = "bandwidth", hbm_ratio
+            bottleneck, utilization = "bandwidth", bandwidth_util
         elif flops and (not byte_count or ridge is not None):
             bottleneck, utilization = "compute", achieved_compute / compute if compute else None
         else:
             bottleneck, utilization = None, None
 
         share = ms / total_ms
-        gain = None
+        trace_gain = None
+        e2e_gain = None
         if utilization is not None:
             # Scale this op's time by achieved / target rate and apply Amdahl's law.
-            new_time = 1 - min(share, 1.0) * (1 - min(utilization / 0.8, 1.0))
-            gain = (1 / new_time - 1) * 100 if new_time > 0 else None
+            saved_ms = min(ms, total_ms) * (1 - min(utilization / 0.8, 1.0))
+            if saved_ms < total_ms:
+                trace_gain = 100 * saved_ms / (total_ms - saved_ms)
+            if e2e_ms is not None and saved_ms < e2e_ms:
+                e2e_gain = 100 * saved_ms / (e2e_ms - saved_ms)
         ops.append({
             **op, "time_share_pct": share * 100, "avg_us": avg_us, "achieved_gbps": achieved_bw,
             "bytes_per_call": bytes_per_call, "compute_dtype": dtype,
@@ -140,11 +191,13 @@ def attribute_ops_roofline(hw_profile: dict, ops_trace: dict) -> dict:
             "l2_bandwidth_pct": achieved_bw / l2_bw * 100 if l2_candidate else None,
             "ridge_flops_per_byte": ridge, "bottleneck": bottleneck,
             "ceiling_pct": utilization * 100 if utilization is not None else None,
-            "projected_e2e_gain_pct": gain,
+            "trace_local_gain_pct": trace_gain,
+            **({"projected_e2e_gain_pct": e2e_gain} if e2e_ms is not None else {}),
         })
     return {
         "model": ops_trace.get("model"), "mode": ops_trace.get("mode"), "total_ms": total_ms,
-        "hardware": ceilings, "ops": sorted(ops, key=lambda op: op["total_ms"], reverse=True),
+        "hardware": ceilings, "device_index": index, "e2e_ms": e2e_ms,
+        "ops": sorted(ops, key=lambda op: op["total_ms"], reverse=True),
     }
 
 
@@ -152,19 +205,22 @@ def format_roofline_markdown(result: dict) -> str:
     columns = (
         "total_ms", "time_share_pct", "avg_us", "bytes_per_call", "achieved_gbps", "achieved_tflops",
         "arithmetic_intensity", "hbm_bandwidth_pct", "l2_bandwidth_pct",
-        "bottleneck", "ceiling_pct", "projected_e2e_gain_pct",
+        "bottleneck", "ceiling_pct", "trace_local_gain_pct",
     )
     tiers = {"l2_candidate": "L2 candidate", "hbm": "HBM-dominant"}
     lines = [
         "# Per-op Roofline", "",
-        f"Total time {result['total_ms']:.4g} ms. Projected gains target 80% of the limiting ceiling.", "",
+        f"Trace time {result['total_ms']:.4g} ms. Projected gains target 80% of the limiting ceiling.", "",
     ]
     if result["ops"]:
         lines.extend([result["ops"][0]["estimate_note"], ""])
-    lines.extend([
-        "| Op | Memory tier | ms | Time % | µs/call | Bytes/call | Effective GB/s | TFLOP/s | FLOP/B | HBM ref % | L2 ref % | Limit | Ceiling % | E2E gain % |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
-    ])
+    headers = "| Op | Memory tier | ms | Time % | µs/call | Bytes/call | Effective GB/s | TFLOP/s | FLOP/B | HBM ref % | L2 ref % | Limit | Ceiling % | Trace-only gain % |"
+    separators = "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |"
+    if result["e2e_ms"] is not None:
+        headers += " E2E gain % |"
+        separators += " ---: |"
+        columns += ("projected_e2e_gain_pct",)
+    lines.extend([headers, separators])
     for op in result["ops"]:
         name = op["name"].replace("|", "\\|").replace("\n", " ")
         values = [op[col] for col in columns]

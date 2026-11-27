@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from kernprobe.device import normalize_device_uuid
+from kernprobe.model_files import is_gguf_projector
 from kernprobe.schema import has_valid_timing, read_json_object, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
 
@@ -105,8 +106,20 @@ def _check_profile_device(profile: dict, device: dict) -> None:
         raise ValueError(f"Device profile identity does not match CUDA device {device['device_index']}")
 
 
+def cuda_launch_environment(device_index: int | None, profile_path: Path | None = None) -> dict[str, str] | None:
+    profile = read_json_object(profile_path) if profile_path is not None else None
+    if device_index is None:
+        if not profile or not profile.get("device_uuid"):
+            return None
+        device_index = profile.get("device_index")
+    device = _cuda_device_identity(device_index)
+    if profile is not None:
+        _check_profile_device(profile, device)
+    return _cuda_environment(device)
+
+
 def run_suite_ops_trace(exe: Path, out_dir: Path, device_index: int | None = None) -> Path | None:
-    models = sorted(p for p in out_dir.rglob("*.gguf") if p.is_file())
+    models = sorted(p for p in out_dir.rglob("*.gguf") if p.is_file() and not is_gguf_projector(p))
     model = max(models, key=lambda p: p.stat().st_size, default=None)
     if model is None:
         return None

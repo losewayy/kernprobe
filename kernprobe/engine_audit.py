@@ -8,9 +8,7 @@ import math
 import os
 import random
 import re
-import shutil
 import socket
-import struct
 import subprocess
 import tempfile
 import time
@@ -19,15 +17,13 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
+from kernprobe.model_files import gguf_has_chatml as _gguf_has_chatml
+from kernprobe.runners import find_native_executable
 from kernprobe.schema import read_json_object
 
 ENGINE_DIFF_MODES = ("vs-llama", "fused-vs-unfused", "trace-diff")
 AUDIT_KV_TYPES = ("f16", "q8_0")
 _FUSIONRT_KV = re.compile(r'([a-zA-Z0-9_:/]+)=("[^"]*"|\S+)')
-_SERVER_PREFILL = re.compile(
-    r"^prompt_tokens=(\d+) prefilled_tokens=(\d+) cached_tokens=\d+ prefill_ms=(\S+)\r?$",
-    re.MULTILINE,
-)
 _LLAMA_PERF = re.compile(
     r"\b(?:common_perf_print|llama_perf_context_print|llama_print_timings):\s*(prompt eval|eval) time\s*="
     r"\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*(?:tokens|runs)"
@@ -42,8 +38,8 @@ def compare_layer_traces(
     if not all(math.isfinite(tol) and tol >= 0 for tol in (rel_l2_tol, max_abs_tol)):
         raise ValueError("Trace tolerances must be finite and nonnegative")
     layers_a, layers_b = trace_a.get("layers"), trace_b.get("layers")
-    if not isinstance(layers_a, list) or not isinstance(layers_b, list):
-        raise ValueError("Both traces must contain a layers array")
+    if not isinstance(layers_a, list) or not isinstance(layers_b, list) or not layers_a or not layers_b:
+        raise ValueError("Both traces must contain a nonempty layers array")
 
     layers = []
     for index, (a, b) in enumerate(zip_longest(layers_a, layers_b)):
@@ -51,6 +47,7 @@ def compare_layer_traces(
         row = {
             "index": index, "layer": layer["layer"], "op": layer["op"],
             "sample_rel_l2": None, "sample_max_abs": None, "norm_rel_diff": None,
+            "mean_abs_diff": None, "max_abs_diff": None,
         }
         reason = None
         if a is None or b is None:
@@ -60,24 +57,35 @@ def compare_layer_traces(
             row.update(target_layer=b["layer"], target_op=b["op"])
         else:
             sample_a, sample_b = a.get("sample"), b.get("sample")
-            if sample_a is not None and sample_b is not None:
-                if len(sample_a) != len(sample_b):
-                    reason = "sample_length_mismatch"
-                elif not all(math.isfinite(value) for sample in (sample_a, sample_b) for value in sample):
-                    reason = "nonfinite_sample"
-                elif sample_a:
-                    row["sample_rel_l2"] = math.dist(sample_a, sample_b) / max(math.hypot(*sample_a), 1e-12)
-                    row["sample_max_abs"] = max(abs(x - y) for x, y in zip(sample_a, sample_b))
+            if not sample_a or not sample_b:
+                reason = "missing_sample"
+            elif len(sample_a) != len(sample_b):
+                reason = "sample_length_mismatch"
+            elif not all(math.isfinite(value) for sample in (sample_a, sample_b) for value in sample):
+                reason = "nonfinite_sample"
+            else:
+                row["sample_rel_l2"] = math.dist(sample_a, sample_b) / max(math.hypot(*sample_a), 1e-12)
+                row["sample_max_abs"] = max(abs(x - y) for x, y in zip(sample_a, sample_b))
             norm_a, norm_b = a.get("norm_l2"), b.get("norm_l2")
-            if norm_a is not None and norm_b is not None:
-                if math.isfinite(norm_a) and math.isfinite(norm_b):
-                    row["norm_rel_diff"] = abs(norm_b - norm_a) / max(abs(norm_a), 1e-12)
+            if norm_a is None or norm_b is None:
+                reason = reason or "missing_norm_l2"
+            elif math.isfinite(norm_a) and math.isfinite(norm_b):
+                row["norm_rel_diff"] = abs(norm_b - norm_a) / max(abs(norm_a), 1e-12)
+            else:
+                reason = reason or "nonfinite_norm"
+            for key, delta in (("mean", "mean_abs_diff"), ("max_abs", "max_abs_diff")):
+                x, y = a.get(key), b.get(key)
+                if x is None or y is None:
+                    reason = reason or f"missing_{key}"
+                elif not (math.isfinite(x) and math.isfinite(y)):
+                    reason = reason or f"nonfinite_{key}"
                 else:
-                    reason = reason or "nonfinite_norm"
+                    row[delta] = abs(x - y)
             if any(
                 (row[key] or 0) > tolerance
                 for key, tolerance in (
-                    ("sample_rel_l2", rel_l2_tol), ("sample_max_abs", max_abs_tol), ("norm_rel_diff", rel_l2_tol)
+                    ("sample_rel_l2", rel_l2_tol), ("sample_max_abs", max_abs_tol), ("norm_rel_diff", rel_l2_tol),
+                    ("mean_abs_diff", max_abs_tol), ("max_abs_diff", max_abs_tol),
                 )
             ):
                 reason = reason or "tolerance_exceeded"
@@ -132,53 +140,18 @@ def parse_llama_timings(stderr: str) -> dict[str, float | int]:
     return metrics
 
 
-def _gguf_has_chatml(model: Path) -> bool:
-    # fusionrt applies ChatML only when both control tokens are in the vocabulary.
-    scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-    with model.open("rb") as stream:
-        def unpack(fmt: str) -> tuple:
-            return struct.unpack(fmt, stream.read(struct.calcsize(fmt)))
-
-        def read_string() -> bytes:
-            length, = unpack("<Q")
-            if length > 16 * 1024 * 1024:
-                raise ValueError("GGUF metadata string is too large")
-            return stream.read(length)
-
-        try:
-            magic, version, _, fields = unpack("<4sIQQ")
-            if magic != b"GGUF" or version not in (2, 3):
-                raise ValueError("Expected a little-endian GGUF v2 or v3 model")
-            for _ in range(fields):
-                key = read_string()
-                kind, = unpack("<I")
-                count = 1
-                if kind == 9:
-                    kind, count = unpack("<IQ")
-                if kind == 8:
-                    if key == b"tokenizer.ggml.tokens":
-                        markers = {b"<|im_start|>", b"<|im_end|>"}
-                        for _ in range(count):
-                            markers.discard(read_string())
-                            if not markers:
-                                return True
-                        return False
-                    for _ in range(count):
-                        length, = unpack("<Q")
-                        stream.seek(length, os.SEEK_CUR)
-                else:
-                    stream.seek(scalar_sizes[kind] * count, os.SEEK_CUR)
-        except (struct.error, KeyError, OverflowError) as exc:
-            raise ValueError("Invalid GGUF tokenizer metadata") from exc
-    return False
+def format_engine_prompt(model: Path, prompt: str, chatml: bool) -> str:
+    if chatml and model.suffix.lower() == ".gguf" and _gguf_has_chatml(model):
+        return f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+    return prompt
 
 
 def _executable(name: str | Path) -> str:
-    path = Path(shutil.which(os.fspath(name)) or name).resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"Executable not found: {name}")
-    if os.name == "nt" and path.suffix.lower() in {".bat", ".cmd"}:
+    if Path(name).suffix.lower() in {".bat", ".cmd"}:
         raise ValueError("Pass a native engine executable")
+    path = find_native_executable(name)
+    if path is None:
+        raise FileNotFoundError(f"Native executable not found: {name}")
     return str(path)
 
 
@@ -189,15 +162,22 @@ def _model_path(model: str | Path) -> Path:
     return path
 
 
-def _fusionrt_options(kv_type: str | None, max_seq: int | None, profile: str | Path | None) -> list[str]:
+def _fusionrt_options(
+    kv_type: str | None, max_seq: int | None, profile: str | Path | None, *,
+    spec_mtp: bool = False, slots: int | None = None,
+) -> list[str]:
     if kv_type is not None and kv_type not in AUDIT_KV_TYPES:
         raise ValueError("KV type must be f16 or q8_0")
     if max_seq is not None and (type(max_seq) is not int or max_seq < 1):
         raise ValueError("max_seq must be a positive integer")
     options = []
-    for flag, value in (("--kv-type", kv_type), ("--max-seq", max_seq), ("--profile", profile)):
+    if slots is not None and (type(slots) is not int or slots < 1):
+        raise ValueError("slots must be a positive integer")
+    for flag, value in (("--kv-type", kv_type), ("--max-seq", max_seq), ("--profile", profile), ("--slots", slots)):
         if value is not None:
             options.extend([flag, str(value)])
+    if spec_mtp:
+        options.append("--spec-mtp")
     return options
 
 
@@ -224,6 +204,12 @@ def _run_fusionrt(command: list[str]) -> dict[str, Any]:
     result = parse_fusionrt_run_output(stdout, preserve_text=True)
     if not result["metrics"] or not text_marker:
         raise RuntimeError("fusionrt did not report generation text and timings")
+    prompt, generated = (result["metrics"].get(key) for key in ("prompt_toks", "gen_toks"))
+    ids = result["output_ids"]
+    if prompt is None or generated is None or prompt < 0 or generated < 0 or len(ids) != prompt + generated:
+        raise RuntimeError("fusionrt output IDs do not match the reported prompt and generation lengths")
+    result["prompt_ids"] = ids[:prompt]
+    result["generated_ids"] = ids[prompt:]
     return result
 
 
@@ -245,6 +231,8 @@ def run_engine_diff(
     max_seq: int | None = None,
     profile: str | Path | None = None,
     fa: bool = False,
+    spec_mtp: bool = False,
+    slots: int | None = None,
     trace_a: dict | str | Path | None = None,
     trace_b: dict | str | Path | None = None,
 ) -> dict:
@@ -263,7 +251,7 @@ def run_engine_diff(
     model_path = _model_path(model)
     command = [
         _executable(fusionrt), "run", "--model", str(model_path), "--prompt", prompt, "--steps", str(steps),
-        *_fusionrt_options(kv_type, max_seq, profile),
+        *_fusionrt_options(kv_type, max_seq, profile, spec_mtp=spec_mtp, slots=slots),
     ]
     if mode == "vs-llama":
         llama_exe = _executable(llama or "llama-completion")
@@ -291,6 +279,7 @@ def run_engine_diff(
         common = len(os.path.commonprefix((text_a, text_b)))
         comparison = {
             "exact_match": text_a == text_b,
+            "comparison_kind": "text",
             "common_prefix_chars": common,
             "common_prefix_ratio": common / max(len(text_a), len(text_b)) if text_a or text_b else 1.0,
         }
@@ -298,9 +287,14 @@ def run_engine_diff(
     else:
         candidate = _run_fusionrt(command)
         baseline = _run_fusionrt([*command, "--unfused"])
-        ids_a, ids_b = candidate["output_ids"], baseline["output_ids"]
+        ids_a, ids_b = candidate["generated_ids"], baseline["generated_ids"]
         index = next((i for i, (a, b) in enumerate(zip_longest(ids_a, ids_b)) if a != b), None)
-        comparison = {"exact_match": index is None, "first_diverging_token_idx": index}
+        prompt_match = candidate["prompt_ids"] == baseline["prompt_ids"]
+        failure = "zero_generated_tokens" if not ids_a or not ids_b else "prompt_ids_mismatch" if not prompt_match else None
+        comparison = {
+            "exact_match": failure is None and index is None, "comparison_kind": "generated_token_ids",
+            "prompt_ids_match": prompt_match, "failure_reason": failure, "first_diverging_token_idx": index,
+        }
         runs = {"fused": candidate, "unfused": baseline}
     prefill = _phase_speedup(candidate, baseline, "prefill")
     decode = _phase_speedup(candidate, baseline, "decode")
@@ -321,23 +315,27 @@ def format_engine_diff_markdown(result: dict) -> str:
         first = result["first_diverging_layer"]
         lines.append(f"First divergence at trace index **{first['index']}**." if first else "Traces match within tolerance.")
         lines.extend([
-            "", "| Layer | Op | Sample relative L2 | Sample max abs | Norm relative diff | Status |",
-            "| ---: | --- | ---: | ---: | ---: | --- |",
+            "", "| Layer | Op | Sample relative L2 | Sample max abs | Norm relative diff | Mean diff | Max abs diff | Status |",
+            "| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |",
         ])
         for row in result["layers"]:
             op = str(row["op"]).replace("|", "\\|").replace("\n", " ")
             lines.append(
                 f"| {row['layer']} | {op} | {fmt(row['sample_rel_l2'])} | {fmt(row['sample_max_abs'])} | "
-                f"{fmt(row['norm_rel_diff'])} | {row['reason'] or 'pass'} |"
+                f"{fmt(row['norm_rel_diff'])} | {fmt(row['mean_abs_diff'])} | {fmt(row['max_abs_diff'])} | "
+                f"{row['reason'] or 'pass'} |"
             )
     else:
+        match_kind = "Text" if result["mode"] == "vs-llama" else "Generated token ID"
         lines.extend(["| Metric | Result |", "| --- | ---: |",
-                      f"| Exact match | {'yes' if result['exact_match'] else 'no'} |"])
+                      f"| {match_kind} exact match | {'yes' if result['exact_match'] else 'no'} |"])
         if result["mode"] == "vs-llama":
             lines.append(f"| Common text prefix | {result['common_prefix_ratio']:.1%} |")
         else:
             index = result["first_diverging_token_idx"]
             lines.append(f"| First diverging token index | {index if index is not None else '—'} |")
+            if result["failure_reason"]:
+                lines.append(f"| Failure reason | {result['failure_reason']} |")
         lines.extend([
             f"| Prefill throughput delta | {fmt(result['prefill_delta_pct'], '%')} |",
             f"| Decode throughput delta | {fmt(result['decode_delta_pct'], '%')} |",
@@ -346,10 +344,14 @@ def format_engine_diff_markdown(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_passkey_prompt(length: int, *, seed: int = 42, passkey: str | None = None) -> tuple[str, str]:
+def build_passkey_prompt(
+    length: int, *, seed: int = 42, passkey: str | None = None, needle_depth: float = 0.5,
+) -> tuple[str, str]:
     """Place a deterministic passkey halfway through a word-based prompt estimate."""
     if type(length) is not int or length < 1:
         raise ValueError("Prompt length must be a positive integer")
+    if not 0 <= needle_depth <= 1:
+        raise ValueError("Needle depth must be between 0 and 1")
     if passkey is None:
         passkey = str(random.Random(seed).randrange(100_000, 1_000_000))
     if not passkey or any(char.isspace() for char in passkey):
@@ -360,7 +362,7 @@ def build_passkey_prompt(length: int, *, seed: int = 42, passkey: str | None = N
     count = max(0, length - len(f"{intro} {needle} {question}".split()))
     words = "river road tree bird lamp book stone grass cloud field rain hill wind leaf sea sun".split()
     filler = random.Random(f"{seed}:passkey-filler").choices(words, k=count)
-    midpoint = count // 2
+    midpoint = int(count * needle_depth)
     prompt = "\n".join((intro, " ".join(filler[:midpoint]), needle, " ".join(filler[midpoint:]), question))
     return prompt, passkey
 
@@ -410,25 +412,44 @@ def _wait_for_fusionrt(proc: subprocess.Popen, port: int, log: Any) -> dict:
 
 
 def _passkey_result(response: dict, log_text: str, elapsed_ms: float, passkey: str) -> dict:
-    matches = _SERVER_PREFILL.findall(log_text)
-    if not matches:
+    fields = [
+        dict(_FUSIONRT_KV.findall(line)) for line in log_text.splitlines()
+        if "prompt_tokens=" in line and "prefill_ms=" in line
+    ]
+    if not fields:
         raise RuntimeError("fusionrt did not report prefill timings")
-    prompt_toks, prefilled_toks, prefill_ms = matches[-1]
+    row = fields[-1]
     usage = response["usage"]
-    prompt_tokens = int(prompt_toks)
-    if prompt_tokens != usage["prompt_tokens"]:
+    prompt_tokens = int(row["prompt_tokens"])
+    if prompt_tokens != _prompt_token_count(response):
         raise RuntimeError("fusionrt prefill timings did not match the response")
-    prefilled_tokens, prefill_ms = int(prefilled_toks), float(prefill_ms)
+    prefilled_tokens = int(row.get("prefilled_tokens", prompt_tokens - int(row.get("cached_tokens", 0))))
+    cached_tokens = prompt_tokens - prefilled_tokens
+    if prefilled_tokens < 0 or cached_tokens < 0 or int(row.get("cached_tokens", cached_tokens)) != cached_tokens:
+        raise RuntimeError("fusionrt reported inconsistent prefill token counts")
+    prefill_ms = float(row["prefill_ms"])
     if not math.isfinite(prefill_ms) or prefill_ms < 0:
         raise RuntimeError("fusionrt reported invalid prefill timing")
     generated = usage["completion_tokens"]
     output = response["choices"][0]["text"]
-    decode_ms = elapsed_ms - prefill_ms
+    engine_decode = "decode_ms" in row or "decode_tok/s" in row
+    decode_ms = float(row["decode_ms"]) if "decode_ms" in row else None
+    if decode_ms is None and not engine_decode and elapsed_ms > prefill_ms:
+        decode_ms = elapsed_ms - prefill_ms
+    decode_rate = float(row["decode_tok/s"]) if "decode_tok/s" in row else (
+        generated * 1000 / decode_ms if decode_ms is not None and decode_ms > 0 else None
+    )
+    if any(value is not None and (not math.isfinite(value) or value < 0) for value in (decode_ms, decode_rate)):
+        raise RuntimeError("fusionrt reported invalid decode timing")
     return {
         "passed": output.strip() == passkey, "output_text": output,
         "prompt_toks": prompt_tokens, "prefilled_toks": prefilled_tokens, "gen_toks": generated,
+        "prefilled_tokens": prefilled_tokens, "cached_tokens": cached_tokens,
+        "prefill_scope": "prefix_reuse" if cached_tokens else "cold",
         "prefill_tok/s": prefilled_tokens * 1000 / prefill_ms if prefill_ms > 0 else None,
-        "decode_tok/s": generated * 1000 / decode_ms if decode_ms > 0 else None,
+        "decode_ms": decode_ms, "decode_tok/s": decode_rate,
+        "decode_timing_source": "engine" if engine_decode else "request_estimate",
+        **{key: int(row[key]) for key in ("spec_proposed", "spec_accepted") if key in row},
     }
 
 
@@ -455,12 +476,12 @@ def _prompt_token_count(response: dict) -> int:
     return actual
 
 
-def _calibrate_passkey(port: int, target: int, seed: int, passkey: str) -> tuple[str, int]:
+def _calibrate_passkey(port: int, target: int, seed: int, passkey: str, depth: float) -> tuple[str, int]:
     lower, upper = 0, None
     words = target
     best = None
     for _ in range(12):
-        prompt, _ = build_passkey_prompt(words, seed=seed, passkey=passkey)
+        prompt, _ = build_passkey_prompt(words, seed=seed, passkey=passkey, needle_depth=depth)
         try:
             response = _request_fusionrt(port, "/v1/completions", 900, {
                 "prompt": prompt, "max_tokens": 0, "temperature": 0,
@@ -504,45 +525,51 @@ def run_longctx_audit(
     seed: int = 42,
     passkey: str | None = None,
     steps: int = 16,
+    needle_depths: tuple[float, ...] = (0.5,),
+    spec_mtp: bool = False,
+    slots: int | None = None,
 ) -> dict:
     """Calibrate prompts once, then measure each KV dtype with identical inputs and capacity."""
     if not lengths or not kv_types or type(steps) is not int or steps < 1:
         raise ValueError("Provide lengths, KV types and positive integer steps")
     if any(type(length) is not int or length < 1 for length in lengths):
         raise ValueError("Prompt length must be a positive integer")
+    if not needle_depths or any(not 0 <= depth <= 1 for depth in needle_depths):
+        raise ValueError("Needle depths must be between 0 and 1")
+    tiers = list(dict.fromkeys((length, depth) for length in lengths for depth in needle_depths))
     _, key = build_passkey_prompt(1, seed=seed, passkey=passkey)
     for kv_type in kv_types:
-        _fusionrt_options(kv_type, max_seq, profile)
+        _fusionrt_options(kv_type, max_seq, profile, spec_mtp=spec_mtp, slots=slots)
     model_path = _model_path(model)
     engine = _executable(fusionrt)
     engine_errors = (OSError, http.client.HTTPException, RuntimeError, ValueError, KeyError, TypeError, IndexError)
-    prompts: dict[int, tuple[str, int]] = {}
-    calibration_errors: dict[int, str] = {}
+    prompts: dict[tuple[int, float], tuple[str, int]] = {}
+    calibration_errors: dict[tuple[int, float], str] = {}
     try:
         # An over-capacity response includes the exact token count before running any model kernels.
         with _serve_longctx(engine, model_path, _fusionrt_options(kv_types[0], 1, profile)) as (port, _, _):
-            for target in sorted(set(lengths)):
+            for tier in tiers:
                 try:
-                    prompts[target] = _calibrate_passkey(port, target, seed, key)
+                    prompts[tier] = _calibrate_passkey(port, tier[0], seed, key, tier[1])
                 except engine_errors as exc:
-                    calibration_errors[target] = str(exc)
+                    calibration_errors[tier] = str(exc)
     except engine_errors as exc:
-        calibration_errors.update((target, str(exc)) for target in lengths if target not in prompts)
+        calibration_errors.update((tier, str(exc)) for tier in tiers if tier not in prompts)
 
     context = max_seq if max_seq is not None else max((actual for _, actual in prompts.values()), default=max(lengths)) + steps
     rows = []
     for kv_type in kv_types:
         pending = []
-        for target in lengths:
-            prompt, actual = prompts.get(target, ("", None))
+        for target, depth in tiers:
+            prompt, actual = prompts.get((target, depth), ("", None))
             row = {
                 "length": target, "target_tokens": target, "actual_tokens": actual,
                 "prompt_words": len(prompt.split()), "kv_type": kv_type, "passkey": key,
-                "max_seq": context, "passed": False,
+                "max_seq": context, "needle_depth": depth, "passed": False,
             }
             rows.append(row)
-            if target in calibration_errors:
-                row["error"] = f"Prompt calibration failed: {calibration_errors[target]}"
+            if (target, depth) in calibration_errors:
+                row["error"] = f"Prompt calibration failed: {calibration_errors[target, depth]}"
             elif actual < target:
                 row["error"] = f"Calibrated prompt fell short of tier ({actual} < {target} tokens)"
             elif actual + steps > context:
@@ -553,7 +580,8 @@ def run_longctx_audit(
             continue
 
         try:
-            with _serve_longctx(engine, model_path, _fusionrt_options(kv_type, context, profile)) as (port, log, health):
+            options = _fusionrt_options(kv_type, context, profile, spec_mtp=spec_mtp, slots=slots)
+            with _serve_longctx(engine, model_path, options) as (port, log, health):
                 effective_context = health.get("max_seq", context)
                 if effective_context != context:
                     for _, row in pending:
@@ -586,11 +614,12 @@ def run_longctx_audit(
                 if not row["passed"] and "error" not in row:
                     row["error"] = str(exc)
 
-    rows.sort(key=lambda row: lengths.index(row["length"]))
+    order = {tier: index for index, tier in enumerate(tiers)}
+    rows.sort(key=lambda row: order[row["length"], row["needle_depth"]])
     return {
         "model": model_path.name, "max_seq": context, "seed": seed, "steps": steps,
         "passed": all(row["passed"] for row in rows), "runs": rows,
-        "decode_estimate": "Decode throughput uses request time minus engine-reported prefill time and includes HTTP and tokenization overhead.",
+        "decode_estimate": "Legacy logs estimate decode from request time minus prefill, including HTTP and tokenization overhead.",
     }
 
 
@@ -603,8 +632,8 @@ def format_longctx_audit_markdown(result: dict) -> str:
         "# Long-context passkey audit", "",
         f"Model {result['model']}, requested context capacity {result['max_seq']:,} tokens, seed {result['seed']}.",
         result["decode_estimate"], "",
-        "| Target tokens | Actual tokens | Prompt words | KV type | Prefill tok/s | Estimated decode tok/s | Verdict |",
-        "| ---: | ---: | ---: | --- | ---: | ---: | --- |",
+        "| Target tokens | Actual tokens | Needle depth | KV type | Prefilled | Cache reuse | Prefill tok/s | Decode tok/s | Decode timing | Verdict |",
+        "| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for row in result["runs"]:
         verdict = "PASS" if row["passed"] else "**FAIL**"
@@ -614,7 +643,7 @@ def format_longctx_audit_markdown(result: dict) -> str:
             verdict += f" ({clean_detail})"
         lines.append(
             f"| {row['target_tokens']:,} | {row['actual_tokens'] if row['actual_tokens'] is not None else '—'} | "
-            f"{row['prompt_words']:,} | {row['kv_type']} | "
-            f"{value(row, 'prefill_tok/s')} | {value(row, 'decode_tok/s')} | {verdict} |"
+            f"{row['needle_depth']:.0%} | {row['kv_type']} | {row.get('prefilled_tokens', '—')} | {row.get('cached_tokens', '—')} | "
+            f"{value(row, 'prefill_tok/s')} | {value(row, 'decode_tok/s')} | {row.get('decode_timing_source', '—')} | {verdict} |"
         )
     return "\n".join(lines) + "\n"

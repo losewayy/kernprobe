@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -22,11 +21,14 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from kernprobe import __version__
-from kernprobe.engine_audit import parse_fusionrt_run_output, parse_llama_timings
+from kernprobe.device import normalize_device_uuid
+from kernprobe.engine_audit import format_engine_prompt, parse_fusionrt_run_output, parse_llama_timings
+from kernprobe.model_files import is_gguf_projector
 from kernprobe.roofline import attribute_ops_roofline, extract_hardware_ceilings
+from kernprobe.runners import find_companion_executable
 from kernprobe.schema import read_json_object, utc_now_iso, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
-from kernprobe.suite import run_suite_stages
+from kernprobe.suite import _cuda_device_identity, cuda_launch_environment, run_suite_stages
 from kernprobe.telemetry import collect_hardware_info
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
@@ -35,18 +37,6 @@ _LLAMA_BENCH_ROW = re.compile(
     r"^\|(?:[^|]*\|)*\s*((?:pp|tg)\d+)\s*\|\s*(\d+(?:\.\d+)?)(?=\s|\|)"
 )
 _FUSIONRT_BENCH_ROW = re.compile(r"^\s*((?:pp|tg)\d+)\s+median=(\d+(?:\.\d+)?)(?=\s|$)", re.MULTILINE)
-
-
-def _find_exe(explicit: str | None, candidates: list[Path], fallback_name: str) -> Path | None:
-    if explicit:
-        p = Path(explicit)
-        if p.exists():
-            return p
-    for cand in candidates:
-        if cand.exists():
-            return cand
-    found = shutil.which(fallback_name)
-    return Path(found) if found else None
 
 
 @dataclass
@@ -66,9 +56,6 @@ def build_ui_config(
     llama_dir: str | None = None,
     device_index: int | None = None,
 ) -> UiConfig:
-    repo_root = Path(__file__).resolve().parents[1]
-    sibling_root = repo_root.parent
-
     env_data = os.environ.get("KERNPROBE_DATA_DIR")
     if data_dir:
         resolved_data = Path(data_dir)
@@ -77,21 +64,15 @@ def build_ui_config(
     else:
         resolved_data = Path.cwd() / "suite_out"
 
-    llama_candidates_completion: list[Path] = []
-    llama_candidates_bench: list[Path] = []
     resolved_llama_dir = llama_dir or os.environ.get("LLAMA_BIN_DIR")
-    if resolved_llama_dir:
-        llama_candidates_completion.append(Path(resolved_llama_dir) / "llama-completion.exe")
-        llama_candidates_completion.append(Path(resolved_llama_dir) / "llama-completion")
-        llama_candidates_bench.append(Path(resolved_llama_dir) / "llama-bench.exe")
-        llama_candidates_bench.append(Path(resolved_llama_dir) / "llama-bench")
+    llama_directory = Path(resolved_llama_dir) if resolved_llama_dir else None
 
     return UiConfig(
         data_dir=resolved_data,
-        inferpeak_exe=_find_exe(inferpeak, [sibling_root / "inferpeak" / "build" / "inferpeak.exe"], "inferpeak"),
-        fusionrt_exe=_find_exe(fusionrt, [sibling_root / "fusionrt" / "build" / "fusionrt.exe"], "fusionrt"),
-        llama_completion_exe=_find_exe(None, llama_candidates_completion, "llama-completion"),
-        llama_bench_exe=_find_exe(None, llama_candidates_bench, "llama-bench"),
+        inferpeak_exe=find_companion_executable("inferpeak", inferpeak),
+        fusionrt_exe=find_companion_executable("fusionrt", fusionrt),
+        llama_completion_exe=find_companion_executable("llama-completion", directory=llama_directory),
+        llama_bench_exe=find_companion_executable("llama-bench", directory=llama_directory),
         device_index=device_index,
     )
 
@@ -110,12 +91,13 @@ def discover_public_models(data_dir: Path) -> list[dict[str, Any]]:
             continue
         for ext in ("*.gguf", "*.safetensors"):
             for fp in sorted(root.rglob(ext)):
-                if fp.name.endswith(".incomplete") or fp in seen:
+                if fp in seen or not fp.is_file() or is_gguf_projector(fp):
                     continue
                 seen.add(fp)
                 models.append(
                     {
                         "name": fp.name,
+                        "kind": "gguf" if fp.suffix.lower() == ".gguf" else "safetensors",
                         "path": str(fp),
                         "size_mb": round(fp.stat().st_size / (1024 * 1024), 1),
                     }
@@ -123,8 +105,12 @@ def discover_public_models(data_dir: Path) -> list[dict[str, Any]]:
     return models
 
 
-def parse_fusionrt_bench_model_output(stdout: str) -> dict[str, float]:
-    return {phase: float(rate) for phase, rate in _FUSIONRT_BENCH_ROW.findall(stdout)}
+def parse_fusionrt_bench_model_output(stdout: str) -> dict[str, float | bool | int | None]:
+    result = {phase: float(rate) for phase, rate in _FUSIONRT_BENCH_ROW.findall(stdout)}
+    header = next((line for line in stdout.splitlines() if line.startswith("model=") and " backend=" in line), "")
+    graph = re.search(r"\bgraph=(true|false)\b", header)
+    reps = re.search(r"\breps=(\d+)\b", header)
+    return {**result, "graph": graph[1] == "true" if graph else None, "reps": int(reps[1]) if reps else None}
 
 
 def parse_llama_bench_output(stdout: str) -> dict[str, float]:
@@ -192,7 +178,7 @@ def _snapshot_metrics(
             rate = run.get(f"{phase}_tok_per_s")
             if rate:
                 record(f"{run['engine']} · {phase}", rate, "tok/s", True,
-                       [race["model"], run.get("prompt_toks", race["prompt_toks"])])
+                       [race["model"], *[run.get(key) for key in ("pp", "tg", "reps", "prompt_kind", "graph")]])
     if chat:
         for engine in ("fusionrt", "llama"):
             for phase in ("prefill", "decode"):
@@ -254,6 +240,17 @@ class UiState:
             profile = read_json_object(self.cfg.data_dir / "device_profile.json")
         except FileNotFoundError:
             profile = read_json_object(self.cfg.data_dir / "inferpeak.json")
+        if self.cfg.device_index is not None:
+            selected = _cuda_device_identity(self.cfg.device_index)
+            for artifact in (trace, profile):
+                if artifact.get("backend") not in (None, "cuda"):
+                    raise ValueError("Roofline artifact backend does not match the selected CUDA device")
+                artifact_uuid = artifact.get("device_uuid")
+                if artifact_uuid and normalize_device_uuid(artifact_uuid) != selected["device_uuid"]:
+                    raise ValueError("Roofline artifact UUID does not match the selected CUDA device")
+                if not artifact_uuid and artifact.get("device_index", self.cfg.device_index) != self.cfg.device_index:
+                    raise ValueError("Roofline artifact device index does not match the selected CUDA device")
+            trace = trace | {"device_index": self.cfg.device_index, "backend": "cuda"}
         return attribute_ops_roofline(profile, trace)
 
     def save_snapshot(self, label: str) -> dict:
@@ -319,6 +316,7 @@ class UiState:
             "version": __version__,
             "generated_at": utc_now_iso(),
             "data_dir": str(self.cfg.data_dir),
+            "device_index": self.cfg.device_index,
             "tools": {
                 "inferpeak": str(self.cfg.inferpeak_exe) if self.cfg.inferpeak_exe else None,
                 "fusionrt": str(self.cfg.fusionrt_exe) if self.cfg.fusionrt_exe else None,
@@ -405,6 +403,8 @@ class UiState:
         model_path = str(payload.get("model_path", "")).strip()
         if not model_path or not Path(model_path).exists():
             raise FileNotFoundError(f"Model file not found: {model_path}")
+        if is_gguf_projector(Path(model_path)):
+            raise ValueError("Select a GGUF language model instead of a multimodal projector")
 
         backend = str(payload.get("backend", "cuda"))
         if backend not in ("cuda", "vulkan"):
@@ -414,6 +414,7 @@ class UiState:
         use_chatml = bool(payload.get("chatml", True))
         ignore_eos = bool(payload.get("ignore_eos", False))
         run_llama = bool(payload.get("run_llama", True))
+        engine_prompt = format_engine_prompt(Path(model_path), prompt, use_chatml)
 
         fr_cmd = [
             str(self.cfg.fusionrt_exe),
@@ -423,22 +424,26 @@ class UiState:
             "--model",
             model_path,
             "--prompt",
-            prompt,
+            engine_prompt,
             "--steps",
             str(steps),
         ]
-        if backend == "cuda" and use_graph:
-            fr_cmd.append("--graph")
         profile = self.cfg.data_dir / "device_profile.json"
-        if backend == "cuda" and profile.is_file():
-            fr_cmd.extend(["--profile", str(profile)])
-        if use_chatml:
-            fr_cmd.append("--chatml")
+        profile_path = profile if profile.is_file() and backend == "cuda" else None
+        cuda_env = cuda_launch_environment(self.cfg.device_index, profile_path) if backend == "cuda" or run_llama else None
+        if backend == "cuda":
+            fr_cmd.append("--graph" if use_graph else "--no-graph")
+            if profile_path:
+                fr_cmd.extend(["--profile", str(profile_path)])
         if ignore_eos:
             fr_cmd.append("--ignore-eos")
 
         t0 = time.perf_counter()
-        fr_proc = subprocess.run(fr_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        fr_proc = subprocess.run(
+            fr_cmd, env=cuda_env if backend == "cuda" else None, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
         fr_wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if fr_proc.returncode != 0:
             raise RuntimeError(f"fusionrt failed ({fr_proc.returncode}): {fr_proc.stderr or fr_proc.stdout}")
@@ -456,9 +461,6 @@ class UiState:
         llama_metrics: dict[str, float | int] = {}
 
         if run_llama and self.cfg.llama_completion_exe:
-            llama_prompt = (
-                f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n" if use_chatml else prompt
-            )
             lc_cmd = [
                 str(self.cfg.llama_completion_exe),
                 "-m",
@@ -468,9 +470,10 @@ class UiState:
                 "-no-cnv",
                 "--no-display-prompt",
                 "--simple-io",
+                "--no-escape",
                 "--perf",
                 "-p",
-                llama_prompt,
+                engine_prompt,
                 "-n",
                 str(steps),
                 "--temp",
@@ -478,8 +481,13 @@ class UiState:
                 "--top-k",
                 "1",
             ]
+            if ignore_eos:
+                lc_cmd.append("--ignore-eos")
             t1 = time.perf_counter()
-            lc_proc = subprocess.run(lc_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            lc_proc = subprocess.run(
+                lc_cmd, env=cuda_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
             lc_wall_ms = round((time.perf_counter() - t1) * 1000.0, 1)
             if lc_proc.returncode == 0:
                 llama_metrics = parse_llama_timings(lc_proc.stderr)
@@ -496,7 +504,8 @@ class UiState:
                     "metrics": llama_metrics,
                 }
                 res["parity"] = {
-                    "exact_match": fr_text == lc_text,
+                    "comparison_kind": "text",
+                    "text_exact_match": bool(fr_text) and fr_text == lc_text,
                     "shared_prefix_chars": shared_len,
                     "fusionrt_chars": len(fr_text),
                     "llama_chars": len(lc_text),
@@ -517,17 +526,21 @@ class UiState:
             raise RuntimeError("fusionrt executable not found")
         if not model_path or not Path(model_path).exists():
             raise FileNotFoundError(f"Model file not found: {model_path}")
+        if is_gguf_projector(Path(model_path)):
+            raise ValueError("Select a GGUF language model instead of a multimodal projector")
 
         runs: list[dict[str, Any]] = []
         prompt_toks, decode_toks, reps = "128", "64", "3"
         pp, tg = f"pp{prompt_toks}", f"tg{decode_toks}"
         profile = self.cfg.data_dir / "device_profile.json"
         profile_args = ["--profile", str(profile)] if profile.is_file() else []
+        cuda_env = cuda_launch_environment(self.cfg.device_index, profile if profile_args else None)
         proc = subprocess.run(
             [
                 str(self.cfg.fusionrt_exe), "bench-model", "--model", model_path,
                 "--pp", prompt_toks, "--tg", decode_toks, "--reps", reps, "--graph", *profile_args,
             ],
+            env=cuda_env,
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
@@ -537,7 +550,9 @@ class UiState:
         if pp not in fused or tg not in fused:
             raise RuntimeError(f"fusionrt bench-model did not report {pp} and {tg}")
         runs.append({
-            "engine": "fusionrt CUDA (Fused + Graph)",
+            "engine": "fusionrt CUDA (Fused)",
+            "graph": fused["graph"], "pp": int(prompt_toks), "tg": int(decode_toks),
+            "reps": fused["reps"], "prompt_kind": "synthetic_tokens",
             "prefill_tok_per_s": round(fused[pp], 1),
             "decode_tok_per_s": round(fused[tg], 1),
             "prefill_ms": None,
@@ -548,6 +563,7 @@ class UiState:
             lb_proc = subprocess.run(
                 [str(self.cfg.llama_bench_exe), "-m", model_path, "-ngl", "99",
                  "-p", prompt_toks, "-n", decode_toks, "-r", reps],
+                env=cuda_env,
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
@@ -555,6 +571,8 @@ class UiState:
             if pp in lb and tg in lb:
                 runs.append({
                     "engine": "llama.cpp CUDA",
+                    "graph": None, "pp": int(prompt_toks), "tg": int(decode_toks),
+                    "reps": int(reps), "prompt_kind": "synthetic_tokens",
                     "prefill_tok_per_s": round(lb[pp], 1),
                     "decode_tok_per_s": round(lb[tg], 1),
                     "prefill_ms": None,
@@ -581,7 +599,11 @@ class UiState:
                 decode_toks,
                 "--ignore-eos",
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            proc = subprocess.run(
+                cmd, env=cuda_env if extra[1] == "cuda" else None, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=180,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
             if proc.returncode != 0:
                 continue
             parsed = parse_fusionrt_run_output(proc.stdout)
@@ -590,7 +612,9 @@ class UiState:
                 {
                     "engine": label,
                     "reference": True,
-                    "prompt_toks": m.get("prompt_toks"),
+                    "pp": m.get("prompt_toks"), "tg": m.get("gen_toks"),
+                    "reps": 1, "prompt_kind": "natural_text",
+                    "graph": {"true": True, "false": False}.get(m.get("graph")),
                     "prefill_tok_per_s": round(float(m.get("prefill_tok/s", 0.0)), 1),
                     "decode_tok_per_s": round(float(m.get("decode_tok/s", 0.0)), 1),
                     "prefill_ms": round(float(m.get("prefill_ms", 0.0)), 2),

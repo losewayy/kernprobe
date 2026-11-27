@@ -1,18 +1,20 @@
 """Coverage for the engine audit, operator Roofline and history workbench."""
 
 import json
+import struct
 import subprocess
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 
 from kernprobe.engine_audit import compare_layer_traces
 from kernprobe.mcp import handle_jsonrpc_message
 from kernprobe.roofline import attribute_ops_roofline
-from kernprobe.webui import UiConfig, create_server
+from kernprobe.webui import UiConfig, UiState, create_server
 
 
 PROFILE = {
@@ -31,20 +33,44 @@ TRACE = {
 
 
 class WorkbenchTests(unittest.TestCase):
+    def test_roofline_checks_the_selected_gpu_even_for_matching_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            gpu0 = "00000000-0000-4000-8000-000000000001"
+            gpu1 = "00000000-0000-4000-8000-000000000002"
+            for name, content in (("device_profile.json", PROFILE), ("fusionrt_ops_trace.json", TRACE)):
+                (directory / name).write_text(
+                    json.dumps(content | {"backend": "cuda", "device_index": 0, "device_uuid": gpu0}),
+                    encoding="utf-8",
+                )
+            state = UiState(UiConfig(directory, device_index=1))
+            with patch("kernprobe.webui._cuda_device_identity", return_value={"device_uuid": gpu1}):
+                with self.assertRaisesRegex(ValueError, "UUID does not match the selected CUDA device"):
+                    state.roofline()
+
     def test_chat_compare_returns_llama_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             model = directory / "test.gguf"
-            model.touch()
+            def string(value):
+                return struct.pack("<Q", len(value)) + value
+            model.write_bytes(
+                struct.pack("<4sIQQ", b"GGUF", 3, 0, 1) + string(b"tokenizer.ggml.tokens")
+                + struct.pack("<IIQ", 9, 8, 2) + string(b"<|im_start|>") + string(b"<|im_end|>")
+            )
             profile = directory / "device_profile.json"
-            profile.write_text(json.dumps(PROFILE), encoding="utf-8")
-            cfg = UiConfig(directory, fusionrt_exe=Path("fusionrt.exe"), llama_completion_exe=Path("llama-completion.exe"))
+            gpu = "00000000-0000-4000-8000-000000000002"
+            profile.write_text(json.dumps(PROFILE | {
+                "device_uuid": gpu, "device_name": "GPU 1", "device_index": 1, "backend": "cuda",
+            }), encoding="utf-8")
+            cfg = UiConfig(directory, fusionrt_exe=Path("fusionrt.exe"), llama_completion_exe=Path("llama-completion.exe"),
+                           device_index=1)
             server, _ = create_server(cfg, port=0)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             request = Request(
                 f"http://127.0.0.1:{server.server_port}/api/chat-compare",
-                data=json.dumps({"model_path": str(model), "prompt": "Hello"}).encode(),
+                data=json.dumps({"model_path": str(model), "prompt": "Hello", "ignore_eos": True}).encode(),
                 headers={"Content-Type": "application/json"},
             )
             timings = (
@@ -52,13 +78,26 @@ class WorkbenchTests(unittest.TestCase):
                 "common_perf_print:        eval time = 20.0 ms / 4 runs (5.00 ms per token, 200.00 tokens per second)\n"
             )
             try:
-                with patch("kernprobe.webui.subprocess.run", side_effect=[
+                with (patch("kernprobe.webui.subprocess.run", side_effect=[
                     subprocess.CompletedProcess([], 0, "output_text: Hello\n", ""),
                     subprocess.CompletedProcess([], 0, "Hello\n", timings),
-                ]) as run, urlopen(request, timeout=5) as response:
-                    metrics = json.load(response)["llama"]["metrics"]
-                    args = run.call_args_list[0].args[0]
+                ]) as run, patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.device_count", return_value=2),
+                    patch("torch.cuda.get_device_properties", return_value=SimpleNamespace(uuid=gpu, name="GPU 1")),
+                    urlopen(request, timeout=5) as response):
+                    result = json.load(response)
+                    metrics = result["llama"]["metrics"]
+                    self.assertEqual(result["parity"]["comparison_kind"], "text")
+                    self.assertTrue(result["parity"]["text_exact_match"])
+                    fusion, llama = run.call_args_list
+                    args, llama_args = fusion.args[0], llama.args[0]
                     self.assertEqual(args[args.index("--profile") + 1], str(profile))
+                    prompt = args[args.index("--prompt") + 1]
+                    self.assertEqual(prompt, "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n")
+                    self.assertEqual(llama_args[llama_args.index("-p") + 1], prompt)
+                    for call in (fusion, llama):
+                        self.assertIn("--ignore-eos", call.args[0])
+                        self.assertEqual(call.kwargs["env"]["CUDA_VISIBLE_DEVICES"], f"GPU-{gpu}")
                 self.assertEqual(metrics["prefill_tok/s"], 800.0)
                 self.assertEqual(metrics["decode_tok/s"], 200.0)
             finally:
@@ -67,8 +106,8 @@ class WorkbenchTests(unittest.TestCase):
                 thread.join(timeout=2)
 
     def test_first_diverging_layer(self) -> None:
-        head = {"layer": 0, "op": "embed"}
-        attn = {"layer": 1, "op": "attention", "sample": [3, 4], "norm_l2": 5}
+        head = {"layer": 0, "op": "embed", "sample": [0], "norm_l2": 0, "mean": 0, "max_abs": 0}
+        attn = {"layer": 1, "op": "attention", "sample": [3, 4], "norm_l2": 5, "mean": 3.5, "max_abs": 4}
         base = {"layers": [head, attn]}
         self.assertIsNone(compare_layer_traces(base, base)["first_diverging_layer"])
         target = {"layers": [head, {**attn, "sample": [3, 5], "norm_l2": 6}]}
@@ -82,7 +121,7 @@ class WorkbenchTests(unittest.TestCase):
         bandwidth, compute, launch = attribute_ops_roofline(PROFILE, TRACE)["ops"]
         self.assertEqual([op["bottleneck"] for op in (bandwidth, compute, launch)], ["bandwidth", "compute", "launch"])
         self.assertAlmostEqual(bandwidth["ceiling_pct"], 40)
-        self.assertAlmostEqual(bandwidth["projected_e2e_gain_pct"], (1 / 0.75 - 1) * 100)
+        self.assertAlmostEqual(bandwidth["trace_local_gain_pct"], (1 / 0.75 - 1) * 100)
         self.assertAlmostEqual(compute["ceiling_pct"], 30)
         self.assertEqual(launch["avg_us"], 1)
 

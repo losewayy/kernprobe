@@ -751,12 +751,12 @@
       <div class="table-wrap scroll-table" tabindex="0" role="region" aria-label="算子 Roofline 瓶颈排行">
         <table class="data-tbl">
           <thead>
-            <tr><th>算子</th><th>瓶颈</th><th>内存层级</th><th class="num">总耗时</th><th class="num">耗时占比</th><th class="num">单次耗时</th><th class="num">等效 GB/s</th><th class="num">带宽参考占比</th><th class="num">实测 TFLOP/s</th><th class="num">FLOP/B</th><th class="num">实测 / 上限</th><th class="num">端到端提速</th></tr>
+            <tr><th>算子</th><th>瓶颈</th><th>内存层级</th><th class="num">总耗时</th><th class="num">耗时占比</th><th class="num">单次耗时</th><th class="num">等效 GB/s</th><th class="num">带宽参考占比</th><th class="num">实测 TFLOP/s</th><th class="num">FLOP/B</th><th class="num">实测 / 上限</th><th class="num">跟踪内提速</th></tr>
           </thead>
           <tbody id="roofline-tbody"></tbody>
         </table>
       </div>
-      <p class="sheet-desc">端到端提速按单个算子达到实测上限的 80% 估算。</p>
+      <p class="sheet-desc">按单个算子达到实测上限的 80% 估算。提供完整阶段耗时时也显示端到端估算。</p>
     </div>
 
     <div class="sec-head">
@@ -1130,6 +1130,11 @@
     $("colophon-left").textContent = `DATA DIR: ${state.data_dir}`;
   }
 
+  function cacheReadRows(benchmarks, deviceIndex) {
+    const prefix = `cuda${deviceIndex}.cache.read.`;
+    return benchmarks.filter((row) => row.suite === "cache" && row.status === "pass" && row.id.startsWith(prefix));
+  }
+
   function renderTab1(state, profile, empiricalL2Bytes) {
     const ipReport = state.inferpeak && state.inferpeak.report;
     const devs = (ipReport && ipReport.hardware && ipReport.hardware.devices) || (state.hardware && state.hardware.devices) || [];
@@ -1137,12 +1142,14 @@
     const summary = ipReport && ipReport.summary;
     const frBms = (state.fusionrt && state.fusionrt.report && state.fusionrt.report.benchmarks) || [];
 
-    const cudaDev = devs.find((d) => d.backend === "cuda");
+    const cudaIndex = state.device_index ?? profile?.device_index ?? devs.find((d) => d.backend === "cuda")?.index ?? 0;
+    const cudaDev = devs.find((d) => d.backend === "cuda" && d.index === cudaIndex);
     const vk0Dev = devs.find((d) => d.backend === "vulkan" && d.index === 0);
     const peakBenchmark = frBms.reduce((best, b) =>
       b.metrics?.speedup_vs_baseline > (best?.metrics.speedup_vs_baseline ?? 0) ? b : best, null);
     const maxPeakSpd = peakBenchmark?.metrics.speedup_vs_baseline;
-    const cachePeak = bms.filter((b) => b.suite === "cache" && b.id.startsWith("cuda0.cache.read."))
+    const cacheRows = cacheReadRows(bms, cudaIndex);
+    const cachePeak = cacheRows
       .reduce((m, b) => Math.max(m, (b.metrics && b.metrics.achieved_bandwidth_gbps) || 0), 0);
     const cpuCores = state.hardware?.host?.cpu_cores ?? ipReport?.hardware?.host?.cpu_cores;
     $("device-desc").textContent = `GPU 与${cpuCores ? ` ${cpuCores} 线程 CPU` : "多核 CPU"} 的实测带宽`;
@@ -1200,10 +1207,8 @@
       `;
     }).join("");
 
-    const cachePts = bms
-      .filter((b) => b.suite === "cache" && b.id.startsWith("cuda0.cache.read."))
-      .map((b) => ({
-        label: b.id.replace("cuda0.cache.read.", ""),
+    const cachePts = cacheRows.map((b) => ({
+        label: b.id.split(".").at(-1),
         value: (b.metrics && b.metrics.achieved_bandwidth_gbps) || 0,
       }));
     renderCacheStaircase("svg-cache", "tip-cache", cachePts, cudaDev?.peak_bandwidth_gbps,
@@ -1211,11 +1216,15 @@
 
     const bmMap = Object.fromEntries(bms.map((b) => [b.id, b]));
     const gemm = [
-      ["cuda0.gemm.int8.512x4096x4096", "CUDA INT8 TC", "var(--signal)"],
-      ["cuda0.gemm.bf16.512x4096x4096", "CUDA BF16 TC", "var(--ink)"],
-      ["cuda0.gemm.fp16.512x4096x4096", "CUDA FP16 TC", "var(--ink)"],
-      ["cuda0.gemm.fp32.512x4096x4096", "CUDA FP32", "var(--ink-3)"],
-    ].filter(([id]) => bmMap[id]);
+      ["int8", "INT8", "var(--signal)"],
+      ["bf16", "BF16", "var(--ink)"],
+      ["fp16", "FP16", "var(--ink)"],
+      ["fp32", "FP32", "var(--ink-3)"],
+    ].map(([dtype, label, color]) => {
+      const id = `cuda${cudaIndex}.gemm.${dtype}.512x4096x4096`;
+      const tc = bmMap[id]?.metrics?.compute_path === "tensor_core" ? " TC" : "";
+      return [id, `CUDA ${label}${tc}`, color];
+    }).filter(([id]) => bmMap[id]?.status === "pass");
     const gemmSize = gemm[0]?.[0].split(".").at(-1).replaceAll("x", "×");
     $("gemm-title").textContent = `矩阵乘算力对比 (GEMM${gemmSize ? ` ${gemmSize}` : ""})`;
     renderDotBars("svg-gemm", gemm.map(([id, label, color]) => ({
@@ -1263,27 +1272,27 @@
   function renderRaceResult(race) {
     $("race-empty").style.display = "none";
     $("race-content").style.display = "block";
-    const protocol = race.reps ? `pp${race.prompt_toks} / tg${race.decode_toks} · ${race.reps} 次热身后测量` : `${race.prompt_toks} prompt tok`;
-    $("race-meta").textContent = `${race.model} · ${protocol} · ${race.generated_at}`;
+    $("race-meta").textContent = `${race.model} · ${race.generated_at}`;
     const runs = race.runs || [];
-    const colOf = (e) => e.includes("llama") ? "var(--moss)" : (e.includes("Graph") ? "var(--signal)" : (e.includes("Unfused") ? "var(--ink-3)" : "var(--ink)"));
-    const labelOf = (r) => r.engine.replace("fusionrt ", "").replace("llama.cpp ", "llama ") + (r.reference ? " · 参考" : "");
+    const colOf = (r) => r.engine.includes("llama") ? "var(--moss)" : (r.graph ? "var(--signal)" : (r.reference ? "var(--ink-3)" : "var(--ink)"));
+    const graphOf = (r) => r.graph == null ? "" : (r.graph ? " · Graph" : " · Graph 关闭");
+    const labelOf = (r) => r.engine.replace("fusionrt ", "").replace("llama.cpp ", "llama ") + graphOf(r) + (r.reference ? " · 参考" : "");
 
     renderDotBars("svg-race-decode", runs.map((r) => ({
       label: labelOf(r),
       value: r.decode_tok_per_s || 0,
-      color: colOf(r.engine),
+      color: colOf(r),
     })), " tok/s");
 
     renderDotBars("svg-race-prefill", runs.map((r) => ({
       label: labelOf(r),
       value: r.prefill_tok_per_s || 0,
-      color: colOf(r.engine),
+      color: colOf(r),
     })), " tok/s");
 
     $("race-tbody").innerHTML = runs.map((r) => `
       <tr>
-        <td class="mono">${esc(r.engine)}${r.reference ? ` <span class="meta">单次参考${r.prompt_toks == null ? "" : ` · ${esc(r.prompt_toks)} prompt tok`}</span>` : ""}</td>
+        <td class="mono">${esc(r.engine + graphOf(r))}<div class="meta">${r.prompt_kind === "natural_text" ? "自然文本参考" : "合成 token"} · pp${esc(r.pp ?? "-")} / tg${esc(r.tg ?? "-")} · ${esc(r.reps ?? "-")} 次</div></td>
         <td class="num mono"><b>${fmt(r.decode_tok_per_s, 1)}</b></td>
         <td class="num mono">${fmt(r.prefill_tok_per_s, 1)}</td>
         <td class="num mono">${r.prefill_ms !== null && r.prefill_ms !== undefined ? fmt(r.prefill_ms, 2) + " ms" : "-"}</td>
@@ -1446,7 +1455,7 @@
           <td class="num mono"><span class="utilization">
             ${percent(op.ceiling_pct)}${op.ceiling_pct == null ? "" : `<span class="util-track" aria-hidden="true"><span class="util-fill" style="width:${ceiling}%"></span></span>`}
           </span></td>
-          <td class="num mono">${percent(op.projected_e2e_gain_pct)}</td>
+          <td class="num mono">${percent(op.trace_local_gain_pct)}${op.projected_e2e_gain_pct == null ? "" : `<br>端到端 ${percent(op.projected_e2e_gain_pct)}`}</td>
         </tr>
       `;
     }).join("") || '<tr><td colspan="12">暂无算子记录</td></tr>';
@@ -1633,9 +1642,9 @@
 
       if (data.parity) {
         const p = data.parity;
-        $("parity-banner").innerHTML = p.exact_match
-          ? `<span class="stamp ok">PARITY // 100% EXACT MATCH (${p.fusionrt_chars} chars)</span>`
-          : `<span class="stamp warn">PARITY // SHARED PREFIX ${p.shared_prefix_chars} CHARS (fusionrt ${p.fusionrt_chars} vs llama.cpp ${p.llama_chars})</span>`;
+        $("parity-banner").innerHTML = p.text_exact_match
+          ? `<span class="stamp ok">文本一致（${p.fusionrt_chars} 字符）</span>`
+          : `<span class="stamp warn">文本共同前缀 ${p.shared_prefix_chars} 字符（fusionrt ${p.fusionrt_chars}，llama.cpp ${p.llama_chars}）</span>`;
       } else {
         $("parity-banner").innerHTML = "";
       }

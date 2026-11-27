@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -42,7 +41,7 @@ from kernprobe.roofline import (
     format_roofline_diff_markdown,
     format_roofline_markdown,
 )
-from kernprobe.runners import load_callable
+from kernprobe.runners import find_companion_executable, load_callable
 from kernprobe.schema import SCHEMA_PATH, read_json_object, utc_now_iso, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
 from kernprobe.suite import run_suite_stages
@@ -402,6 +401,7 @@ def _cmd_engine_diff(args: argparse.Namespace) -> int:
             mode=args.mode, fusionrt=args.fusionrt, llama=args.llama, model=args.model, prompt=args.prompt,
             steps=args.steps, trace_a=args.trace_a, trace_b=args.trace_b,
             kv_type=args.kv_type, max_seq=args.max_seq, profile=args.profile, fa=args.fa,
+            spec_mtp=args.spec_mtp, slots=args.slots,
         )
         _write_workbench_report(result, format_engine_diff_markdown(result), args)
         deltas = [result.get(key) for key in ("prefill_delta_pct", "decode_delta_pct")]
@@ -443,6 +443,8 @@ def _cmd_longctx_audit(args: argparse.Namespace) -> int:
             fusionrt=args.fusionrt, model=args.model, lengths=tuple(map(int, args.lengths.split(","))),
             kv_types=tuple(dtype.strip() for dtype in args.kv_types.split(",")),
             max_seq=args.max_seq, profile=args.profile, seed=args.seed, passkey=args.passkey, steps=args.steps,
+            needle_depths=tuple(float(depth) for group in (args.needle_depth or ["0.5"]) for depth in group.split(",")),
+            spec_mtp=args.spec_mtp, slots=args.slots,
         )
         _write_workbench_report(result, format_longctx_audit_markdown(result), args)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -451,21 +453,14 @@ def _cmd_longctx_audit(args: argparse.Namespace) -> int:
     return int(not result["passed"])
 
 
-def _resolve_companion_exe(explicit: str | None, repo_rel: str, bin_name: str) -> Path | None:
-    if explicit:
-        p = Path(explicit)
-        return p.resolve() if p.is_file() else None
-    ws_candidate = Path(__file__).resolve().parents[2] / repo_rel
-    if ws_candidate.exists():
-        return ws_candidate
-    found = shutil.which(bin_name)
-    return Path(found) if found else None
+def _resolve_companion_exe(explicit: str | None, bin_name: str) -> Path | None:
+    return find_companion_executable(bin_name, explicit)
 
 
 def _cmd_suite(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
-    inferpeak_exe = _resolve_companion_exe(args.inferpeak, "inferpeak/build/inferpeak.exe", "inferpeak")
-    fusionrt_exe = _resolve_companion_exe(args.fusionrt, "fusionrt/build/fusionrt.exe", "fusionrt")
+    inferpeak_exe = _resolve_companion_exe(args.inferpeak, "inferpeak")
+    fusionrt_exe = _resolve_companion_exe(args.fusionrt, "fusionrt")
     result, errors = run_suite_stages(
         out_dir, inferpeak_exe, fusionrt_exe, quick=args.quick, include_selftest=not args.skip_selftest,
         include_triton=not args.no_triton, include_vulkan=not args.no_vulkan, device_index=args.device,
@@ -586,6 +581,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_engine.add_argument("--max-seq", type=int, help="Context capacity in tokens for both engines")
     p_engine.add_argument("--profile", help="Hardware profile JSON for fusionrt")
     p_engine.add_argument("--fa", action="store_true", help="Enable flash attention in llama.cpp (also enabled for Q8_0 KV)")
+    p_engine.add_argument("--spec-mtp", action="store_true", help="Enable native fusionrt MTP")
+    p_engine.add_argument("--slots", type=int, help="Fusionrt CUDA session slots")
     p_engine.add_argument("--trace-a", help="Reference layer trace JSON")
     p_engine.add_argument("--trace-b", help="Candidate layer trace JSON")
     p_engine.add_argument("--out", help="Write the JSON summary to this path")
@@ -609,7 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--md", help="Write the Markdown report to this path")
     p_diff.set_defaults(func=_cmd_roofline_diff)
 
-    p_longctx = sub.add_parser("longctx-audit", help="Audit midpoint passkey recovery across prompt lengths and KV types")
+    p_longctx = sub.add_parser("longctx-audit", help="Audit passkey recovery across prompt lengths, depths and KV types")
     p_longctx.add_argument("--fusionrt", required=True, help="Path to the fusionrt executable")
     p_longctx.add_argument("--model", required=True, help="Path to the GGUF model")
     p_longctx.add_argument("--lengths", default="8192,32768", help="Comma-separated approximate prompt token counts")
@@ -619,6 +616,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_longctx.add_argument("--seed", type=int, default=42)
     p_longctx.add_argument("--passkey", help="Expected answer (defaults to a six-digit passkey derived from seed)")
     p_longctx.add_argument("--steps", type=int, default=16, help="Maximum generated tokens per prompt")
+    p_longctx.add_argument("--needle-depth", action="append", help="Fraction of filler before the needle (default: 0.5, comma-separated or repeated)")
+    p_longctx.add_argument("--spec-mtp", action="store_true", help="Enable native fusionrt MTP")
+    p_longctx.add_argument("--slots", type=int, help="Fusionrt server session slots")
     p_longctx.add_argument("--out", help="Write the JSON summary to this path")
     p_longctx.add_argument("--md", help="Write the Markdown report to this path")
     p_longctx.set_defaults(func=_cmd_longctx_audit)

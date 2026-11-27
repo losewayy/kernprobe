@@ -9,9 +9,16 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from kernprobe.cli import main
 from kernprobe.compare import compare_reports, format_compare_markdown, mann_whitney_u
-from kernprobe.schema import utc_now_iso, validate_report
+from kernprobe.runners import find_companion_executable
+from kernprobe.schema import has_valid_timing, utc_now_iso, validate_report
+from kernprobe.timing import compute_timing_stats
+
+OFFLINE = os.environ.get("KERNPROBE_TEST_OFFLINE") == "1"
+
 
 
 def _make_sample_report(entries: list[dict]) -> dict:
@@ -35,14 +42,19 @@ def _make_sample_report(entries: list[dict]) -> dict:
     }
 
 
-def _find_sibling_bin(env_var: str, sibling_rel: str) -> Path | None:
-    override = os.environ.get(env_var)
-    if override:
-        p = Path(override)
-        return p if p.exists() else None
-    repo_root = Path(__file__).resolve().parent.parent
-    cand = repo_root.parent / sibling_rel
-    return cand if cand.exists() else None
+def _find_sibling_bin(env_var: str, name: str) -> Path | None:
+    return find_companion_executable(name, os.environ.get(env_var))
+
+
+def _fusionrt_bench_fixture(command, **kwargs):
+    assert command[1:5] == ["bench", "--suite", "all", "--output"], command
+    data = _make_sample_report([{
+        "id": "cuda0.gemm.fp16", "name": "GEMM", "backend": "cuda", "suite": "gemm",
+        "timing": compute_timing_stats([1.0, 1.1, 1.2]),
+        "status": "pass",
+    }])
+    Path(command[5]).write_text(json.dumps(data), encoding="utf-8")
+    return subprocess.CompletedProcess(command, 0, "", "")
 
 
 class TestEcosystemIntegration(unittest.TestCase):
@@ -256,7 +268,7 @@ class TestEcosystemIntegration(unittest.TestCase):
         self.assertEqual(cmp_payload["comparisons"][0]["verdict"], "improvement")
 
     def test_validate_inferpeak_report_if_present(self) -> None:
-        exe = _find_sibling_bin("INFERPEAK_BIN", "inferpeak/build/inferpeak.exe")
+        exe = _find_sibling_bin("INFERPEAK_BIN", "inferpeak")
         if exe is None:
             self.skipTest("inferpeak binary not present in sibling workspace")
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -280,40 +292,27 @@ class TestEcosystemIntegration(unittest.TestCase):
                 self.assertEqual(entry["timing"]["samples_count"], 3)
 
     def test_validate_fusionrt_report_if_present(self) -> None:
-        exe = _find_sibling_bin("FUSIONRT_BIN", "fusionrt/build/fusionrt.exe")
+        exe = Path("fusionrt-fixture") if OFFLINE else _find_sibling_bin("FUSIONRT_BIN", "fusionrt")
         if exe is None:
             self.skipTest("fusionrt binary not present in sibling workspace")
         with tempfile.TemporaryDirectory() as tmpdir:
             out_json = Path(tmpdir) / "fusionrt_bench.json"
-            proc = subprocess.run(
-                [str(exe), "bench", "--suite", "kernels", "--iters", "3", "--output", str(out_json)],
-                capture_output=True,
+            run = _fusionrt_bench_fixture if OFFLINE else subprocess.run
+            proc = run(
+                [str(exe), "bench", "--suite", "all", "--output", str(out_json)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=90,
             )
-            if proc.returncode != 0:
-                # Fallback to default `bench --output` if suite flag varies across versions
-                proc = subprocess.run(
-                    [str(exe), "bench", "--output", str(out_json)],
-                    capture_output=True,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=90,
-                )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             report = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(validate_report(report), [])
+            self.assertTrue(any(row["status"] == "pass" and has_valid_timing(row) for row in report["benchmarks"]))
 
     def test_cli_suite_invocation(self) -> None:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
-        ip_exe = _find_sibling_bin("INFERPEAK_BIN", "inferpeak/build/inferpeak.exe")
-        fr_exe = _find_sibling_bin("FUSIONRT_BIN", "fusionrt/build/fusionrt.exe")
+        ip_exe = _find_sibling_bin("INFERPEAK_BIN", "inferpeak")
+        fr_exe = Path("fusionrt-fixture") if OFFLINE else _find_sibling_bin("FUSIONRT_BIN", "fusionrt")
         with tempfile.TemporaryDirectory() as tmpdir:
             cmd = [
                 sys.executable, "-m", "kernprobe", "suite",
@@ -323,11 +322,35 @@ class TestEcosystemIntegration(unittest.TestCase):
                 cmd.extend(["--inferpeak", str(ip_exe)])
             if fr_exe:
                 cmd.extend(["--fusionrt", str(fr_exe)])
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=180,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-            self.assertEqual(proc.returncode, int(not (ip_exe or fr_exe)), proc.stderr + proc.stdout)
+            if OFFLINE:
+                real_run = subprocess.run
+
+                def run(command, **kwargs):
+                    return _fusionrt_bench_fixture(command, **kwargs) if command[0] == str(fr_exe) else real_run(command, **kwargs)
+
+                with (
+                    patch("kernprobe.cli._resolve_companion_exe", side_effect=[ip_exe, fr_exe]),
+                    patch("kernprobe.suite.subprocess.run", side_effect=run),
+                ):
+                    self.assertEqual(main(cmd[3:]), 0)
+            else:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=300,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                self.assertEqual(proc.returncode, int(not (ip_exe or fr_exe)), proc.stderr + proc.stdout)
+            if ip_exe:
+                root = Path(tmpdir)
+                profile = json.loads((root / "device_profile.json").read_text(encoding="utf-8"))
+                report = json.loads((root / "inferpeak.json").read_text(encoding="utf-8"))
+                self.assertEqual(profile["schema_version"], "device_profile.v1")
+                self.assertGreater(profile["measured_hbm_bw_gbps"], 0)
+                device = next(d for d in report["hardware"]["devices"]
+                              if d["index"] == profile["device_index"] and d["backend"] == profile["backend"])
+                self.assertEqual(device["name"], profile["device_name"])
+                if profile["backend"] == "cuda":
+                    self.assertTrue(profile["device_uuid"])
+                    self.assertEqual(device["device_uuid"], profile["device_uuid"])
             summary = Path(tmpdir) / "suite_summary.md"
             self.assertTrue(summary.exists())
             self.assertIn("GPU Toolchain Suite Summary", summary.read_text(encoding="utf-8"))
