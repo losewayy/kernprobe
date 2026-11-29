@@ -22,6 +22,20 @@ def normalize_device_uuid(value: object) -> str | None:
         return None
 
 
+def artifact_device_uuid(record: dict) -> str | None:
+    """Read the UUID from either companion artifact field, checking agreement."""
+    uuids = set()
+    for field in ("uuid", "device_uuid"):
+        if record.get(field) not in (None, ""):
+            value = normalize_device_uuid(record[field])
+            if value is None:
+                raise ValueError(f"Invalid device UUID in {field}")
+            uuids.add(value)
+    if len(uuids) > 1:
+        raise ValueError("Conflicting uuid and device_uuid")
+    return next(iter(uuids), None)
+
+
 def resolve_device(requested: str | int) -> torch.device:
     value = str(requested)
     if value == "cpu":

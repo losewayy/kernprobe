@@ -17,8 +17,13 @@ dependencies = [
 [project.scripts]
 kernprobe = "kernprobe.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["kernprobe*"]
+[tool.setuptools]
+packages = ["kernprobe", "kernprobe.selftest", "kernprobe.schemas", "kernprobe.ui_static"]
+
+[tool.setuptools.package-dir]
+"kernprobe.schemas" = "schemas"
 
 [tool.setuptools.package-data]
-kernprobe = ["selftest/*.cu", "selftest/*.cpp", "selftest/*.comp", "ui_static/*.html"]
+"kernprobe.selftest" = ["*.cu", "*.cpp", "*.comp"]
+"kernprobe.schemas" = ["*.json"]
+"kernprobe.ui_static" = ["*.html"]

@@ -93,8 +93,11 @@ def _cmd_info(args: argparse.Namespace) -> int:
 
 def _cmd_validate(args: argparse.Namespace) -> int:
     report_path = Path(args.report)
-    data = json.loads(report_path.read_text(encoding="utf-8"))
-    errors = validate_report(data, schema_path=args.schema)
+    try:
+        errors = validate_report(read_json_object(report_path), schema_path=args.schema)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
@@ -239,12 +242,14 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 torch.cuda.synchronize()
             aud = audit_tensors(tgt_out, ref_out.to(torch.float64), thresholds=thresholds)
             if not aud["passed"] and args.shrink_dir:
-                def _fails(cands: tuple[torch.Tensor, ...]) -> bool:
-                    ref_sliced = [
+                def reference_slices(cands: tuple[torch.Tensor, ...]) -> list[torch.Tensor]:
+                    return [
                         inp64[tuple(slice(0, s) for s in cand.shape)]
                         for inp64, cand in zip(c.inputs_fp64, cands)
                     ]
-                    ro = ref_fn(*ref_sliced)
+
+                def _fails(cands: tuple[torch.Tensor, ...]) -> bool:
+                    ro = ref_fn(*reference_slices(cands))
                     to = target_fn(*cands)
                     if isinstance(ro, tuple):
                         ro = ro[0]
@@ -253,7 +258,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                     return not audit_tensors(to, ro.to(torch.float64), thresholds=thresholds)["passed"]
 
                 shrunk = shrink_failing_inputs(_fails, c.inputs_target)
-                repro_txt = emit_repro_script(c.name, shrunk, args.target, args.reference, aud)
+                repro_txt = emit_repro_script(
+                    c.name, shrunk, args.target, args.reference, aud, reference_inputs=reference_slices(shrunk),
+                )
                 repro_dir = Path(args.shrink_dir)
                 repro_dir.mkdir(parents=True, exist_ok=True)
                 repro_file = repro_dir / f"repro_{c.name}.py"
@@ -347,8 +354,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:
-    base_data = json.loads(Path(args.base).read_text(encoding="utf-8"))
-    target_data = json.loads(Path(args.target).read_text(encoding="utf-8"))
+    try:
+        base_data = read_json_object(args.base)
+        target_data = read_json_object(args.target)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     res = compare_reports(
         base_data,
         target_data,
@@ -474,7 +485,10 @@ def _cmd_quality_diff(args: argparse.Namespace) -> int:
 
 def _cmd_roofline(args: argparse.Namespace) -> int:
     try:
-        result = attribute_ops_roofline(read_json_object(args.profile), read_json_object(args.trace))
+        result = attribute_ops_roofline(
+            read_json_object(args.profile), read_json_object(args.trace),
+            backend=args.backend, device_index=args.device_index, uuid=args.device_uuid,
+        )
         _write_workbench_report(result, format_roofline_markdown(result), args)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -486,6 +500,7 @@ def _cmd_roofline_diff(args: argparse.Namespace) -> int:
     try:
         result = diff_ops_roofline(
             read_json_object(args.profile), read_json_object(args.base), read_json_object(args.target),
+            backend=args.backend, device_index=args.device_index, uuid=args.device_uuid,
         )
         _write_workbench_report(result, format_roofline_diff_markdown(result), args)
     except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -690,6 +705,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--out", help="Write the JSON summary to this path")
     p_diff.add_argument("--md", help="Write the Markdown report to this path")
     p_diff.set_defaults(func=_cmd_roofline_diff)
+    for parser in (p_roofline, p_diff):
+        parser.add_argument("--backend", choices=("cuda", "vulkan", "cpu"), help="Backend of a legacy trace")
+        parser.add_argument("--device-index", type=int, help="Device ordinal of a legacy trace")
+        parser.add_argument("--device-uuid", help="Device UUID of a legacy trace")
 
     p_longctx = sub.add_parser("longctx-audit", help="Audit passkey recovery across prompt lengths, depths and KV types")
     p_longctx.add_argument("--fusionrt", required=True, help="Path to the fusionrt executable")
@@ -725,6 +744,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui = sub.add_parser("ui", help="Launch unified 3-in-1 local WebUI dashboard")
     p_ui.add_argument("--host", default="127.0.0.1")
     p_ui.add_argument("--port", type=int, default=8765)
+    p_ui.add_argument("--tls-cert", help="PEM TLS certificate chain for HTTPS")
+    p_ui.add_argument("--tls-key", help="PEM TLS private key for HTTPS")
     p_ui.add_argument("--data-dir", default=None, help="Directory holding inferpeak.json & fusionrt_bench.json")
     p_ui.add_argument("--inferpeak", default=None)
     p_ui.add_argument("--fusionrt", default=None)
@@ -743,6 +764,8 @@ def build_parser() -> argparse.ArgumentParser:
             host=args.host,
             port=args.port,
             open_browser=not args.no_open,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
         )
     )
 

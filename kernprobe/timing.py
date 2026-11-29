@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import time
@@ -12,6 +11,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import torch
 
+from kernprobe.schema import loads_strict_json
 from kernprobe.telemetry import ClockTempSample, NvmlSampler, get_device_l2_bytes
 
 
@@ -365,14 +365,13 @@ def benchmark_interleaved_ab(
     }
 
 
-def parse_vulkan_timestamp_output(raw_text: str) -> dict[str, Any]:
+def parse_vulkan_timestamp_output(output: str | dict[str, Any]) -> dict[str, Any]:
     """Parse Vulkan timestamp query output (JSON or key-value text) into canonical timing_stats."""
-    stripped = raw_text.strip()
     samples_us: list[float] = []
     clock_samples: list[dict[str, Any]] = []
 
-    if stripped.startswith("{"):
-        payload = json.loads(stripped)
+    if isinstance(output, dict) or output.lstrip().startswith("{"):
+        payload = output if isinstance(output, dict) else loads_strict_json(output)
         if "samples_us" in payload:
             samples_us = [float(x) for x in payload["samples_us"]]
         elif "samples_ns" in payload:
@@ -391,13 +390,13 @@ def parse_vulkan_timestamp_output(raw_text: str) -> dict[str, Any]:
     else:
         # Parse text lines like `vk_timestamp_ns=12345` or `vk_ticks=1000 period_ns=1.0`
         period_ns = 1.0
-        m_period = re.search(r"timestamp_period_ns[=:]\s*([0-9eE.+\-]+)", raw_text)
+        m_period = re.search(r"timestamp_period_ns[=:]\s*([0-9eE.+\-]+)", output)
         if m_period:
             period_ns = float(m_period.group(1))
-        for m in re.finditer(r"vk_timestamp_ns[=:]\s*([0-9eE.+\-]+)", raw_text):
+        for m in re.finditer(r"vk_timestamp_ns[=:]\s*([0-9eE.+\-]+)", output):
             samples_us.append(float(m.group(1)) / 1000.0)
         if not samples_us:
-            for m in re.finditer(r"vk_ticks[=:]\s*([0-9eE.+\-]+)", raw_text):
+            for m in re.finditer(r"vk_ticks[=:]\s*([0-9eE.+\-]+)", output):
                 samples_us.append((float(m.group(1)) * period_ns) / 1000.0)
 
     if not samples_us:

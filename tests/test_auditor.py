@@ -1,6 +1,7 @@
 """Tests for FP64 differential auditor across dtypes and auto-shrinking reproducer."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -55,6 +56,51 @@ class TestAuditor(unittest.TestCase):
         script = emit_repro_script("test_case", shrunk, "pkg.mod:target", "pkg.mod:ref")
         self.assertIn("torch.float32", script)
         self.assertIn("pkg.mod:target", script)
+
+    def test_repro_executes_with_nonfinite_inputs(self) -> None:
+        tensor = torch.tensor([float("nan"), float("inf"), float("-inf"), 1.5])
+        script = emit_repro_script("nonfinite", [tensor], "pkg.mod:target")
+        received = []
+        with patch("torch.cuda.is_available", return_value=False), patch(
+            "kernprobe.runners.load_callable", return_value=received.append,
+        ):
+            exec(compile(script, "<generated repro>", "exec"), {"__name__": "__main__"})
+        actual, = received
+        torch.testing.assert_close(actual, tensor, equal_nan=True)
+
+    def test_repro_preserves_large_strided_special_values_and_int64_bits(self) -> None:
+        floats = torch.zeros(160, dtype=torch.float64)[::2]
+        floats[:4] = torch.tensor([float("nan"), float("inf"), float("-inf"), -0.0], dtype=torch.float64)
+        floats.view(torch.int64)[0] = 0x7FF8000000000001
+        integers = torch.tensor([2**63 - 1, -(2**63) + 3], dtype=torch.int64)
+        received = []
+        script = emit_repro_script("wide", [floats, integers], "pkg.mod:target")
+        with patch("torch.cuda.is_available", return_value=False), patch(
+            "kernprobe.runners.load_callable", return_value=lambda *values: received.extend(values),
+        ):
+            exec(compile(script, "<generated repro>", "exec"), {"__name__": "__main__"})
+        actual, actual_ints = received
+        self.assertEqual(actual.stride(), floats.stride())
+        self.assertTrue(torch.equal(actual.view(torch.int64), floats.view(torch.int64)))
+        self.assertTrue(torch.equal(actual_ints, integers))
+
+    def test_repro_preserves_the_original_fp64_reference_inputs(self) -> None:
+        reference = torch.tensor([1 + 2**-45], dtype=torch.float64).expand(70)
+        rounded = reference.to(torch.float32)
+        inputs = []
+
+        def reference_fn(values):
+            inputs.append(values)
+            return torch.ones(1, dtype=torch.float64)
+
+        script = emit_repro_script("reference", [rounded], "pkg.mod:target", "pkg.mod:ref", reference_inputs=[reference])
+        with patch("torch.cuda.is_available", return_value=False), patch(
+            "kernprobe.runners.load_callable", side_effect=[reference_fn, lambda _: torch.ones(1)],
+        ):
+            exec(compile(script, "<generated repro>", "exec"), {"__name__": "__main__"})
+        actual, = inputs
+        self.assertEqual(actual.stride(), reference.stride())
+        self.assertTrue(torch.equal(actual, reference))
 
     def test_cli_audit_identity_and_subnormals(self) -> None:
         import json

@@ -58,6 +58,15 @@ class TestSchema(unittest.TestCase):
             ],
         }
         self.assertEqual(validate_report(report), [])
+        identity = {"backend": "cuda", "device_index": 0, "uuid": "", "device_name": "Test GPU"}
+        calibrated = report | {
+            "roofline": identity | {"measured_hbm_bw_gbps": 500},
+            "roofline_by_device": [identity | {
+                "hbm_bw_gbs": 500, "fp32_tflops": None, "l2_size_bytes": 32 * 1024**2,
+                "l2_size_heuristic": True, "launch_floor_us": None,
+            }],
+        }
+        self.assertEqual(validate_report(calibrated), [])
 
     def test_invalid_report_is_rejected(self) -> None:
         bad = {"schema_version": "wrong", "tool": {"name": "x"}}

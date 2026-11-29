@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import io
+import ipaddress
 import json
 import math
 import os
 import re
+import secrets
+import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -21,17 +27,21 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from kernprobe import __version__
-from kernprobe.device import normalize_device_uuid
 from kernprobe.engine_audit import format_engine_prompt, parse_fusionrt_run_output, parse_llama_timings
 from kernprobe.model_files import is_gguf_projector
 from kernprobe.roofline import attribute_ops_roofline, extract_hardware_ceilings
 from kernprobe.runners import find_companion_executable
-from kernprobe.schema import read_json_object, utc_now_iso, validate_report
+from kernprobe.schema import finite_number, loads_strict_json, read_json_object, utc_now_iso, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
-from kernprobe.suite import _cuda_device_identity, cuda_launch_environment, run_suite_stages
+from kernprobe.suite import cuda_launch_environment, run_suite_stages
 from kernprobe.telemetry import collect_hardware_info
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
+_MAX_REQUEST_BYTES = 1024 * 1024
+_MAX_HTTP_HANDLERS = 16
+_REQUEST_TIMEOUT_S = 5
+_TOKEN_PLACEHOLDER = b"__KERNPROBE_REQUEST_TOKEN__"
+_NONCE_PLACEHOLDER = b"__KERNPROBE_SCRIPT_NONCE__"
 
 _LLAMA_BENCH_ROW = re.compile(
     r"^\|(?:[^|]*\|)*\s*((?:pp|tg)\d+)\s*\|\s*(\d+(?:\.\d+)?)(?=\s|\|)"
@@ -77,20 +87,26 @@ def build_ui_config(
     )
 
 
-def discover_public_models(data_dir: Path) -> list[dict[str, Any]]:
-    models: list[dict[str, Any]] = []
-    seen: set[Path] = set()
+def _model_roots(data_dir: Path) -> tuple[Path, ...]:
     search_roots = [data_dir / "models"]
     env_models = os.environ.get("KERNPROBE_MODELS_DIR")
     if env_models:
-        extra = Path(env_models)
-        if extra not in search_roots:
-            search_roots.append(extra)
+        search_roots.append(Path(env_models))
+    return tuple(dict.fromkeys(root.resolve() for root in search_roots))
+
+
+def discover_public_models(data_dir: Path, *, roots: tuple[Path, ...] | None = None) -> list[dict[str, Any]]:
+    models: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    search_roots = _model_roots(data_dir) if roots is None else roots
     for root in search_roots:
         if not root.exists():
             continue
         for ext in ("*.gguf", "*.safetensors"):
             for fp in sorted(root.rglob(ext)):
+                fp = fp.resolve()
+                if not any(fp.is_relative_to(allowed) for allowed in search_roots):
+                    continue
                 if fp in seen or not fp.is_file() or is_gguf_projector(fp):
                     continue
                 seen.add(fp)
@@ -126,9 +142,9 @@ def _read_json_if_valid(path: Path) -> tuple[dict[str, Any] | None, list[str]]:
     if not path.exists():
         return None, ["missing"]
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_json_object(path)
         errs = validate_report(data)
-        return data, errs
+        return (None if errs else data), errs
     except Exception as exc:
         return None, [str(exc)]
 
@@ -139,15 +155,14 @@ def _snapshot_metrics(
     metrics: dict[str, dict] = {}
 
     def record(name: str, value: Any, unit: str, higher_is_better: bool, context: Any = None) -> None:
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        if finite_number(value) is not None:
             metrics[name] = {
                 "value": value, "unit": unit, "higher_is_better": higher_is_better, "context": context,
             }
 
     for tool, filename in (("inferpeak", "inferpeak.json"), ("fusionrt", "fusionrt_bench.json")):
-        try:
-            report = read_json_object(data_dir / filename)
-        except (FileNotFoundError, ValueError):
+        report, _ = _read_json_if_valid(data_dir / filename)
+        if report is None:
             continue
         for row in report.get("benchmarks", []):
             if row.get("status", "pass") != "pass":
@@ -162,10 +177,10 @@ def _snapshot_metrics(
                 record(f"{name} · {key}", measured.get(key), unit, True)
     try:
         profile = read_json_object(data_dir / "device_profile.json")
-    except (FileNotFoundError, ValueError):
-        profile = None
-    if profile:
         ceilings = extract_hardware_ceilings(profile)
+    except (FileNotFoundError, ValueError):
+        ceilings = {}
+    if ceilings:
         for key, unit, higher in (
             ("measured_hbm_bw_gbps", "GB/s", True), ("measured_fp16_tc_tflops", "TFLOP/s", True),
             ("measured_int8_tc_tflops", "TFLOP/s", True), ("launch_floor_us", "µs", False),
@@ -188,19 +203,31 @@ def _snapshot_metrics(
 
 def _diff_snapshots(base: dict, target: dict) -> dict:
     old, new = base["metrics"], target["metrics"]
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        raise ValueError("Snapshot metrics must be objects")
     deltas = []
     for metric in sorted(old.keys() | new.keys()):
         a, b = old.get(metric), new.get(metric)
-        value_a, value_b = (a["value"] if a else None), (b["value"] if b else None)
+        value_a, value_b = (a["value"] if a is not None else None), (b["value"] if b is not None else None)
+        numeric_a, numeric_b = finite_number(value_a), finite_number(value_b)
+        if (a is not None and numeric_a is None) or (b is not None and numeric_b is None):
+            raise ValueError(f"History metric {metric!r} requires finite numeric values")
         delta_pct = speedup_pct = regression_pct = None
         if a is None or b is None:
             status = "added" if a is None else "removed"
         elif any(a[field] != b[field] for field in ("unit", "higher_is_better", "context")):
             status = "incomparable"
         else:
-            delta_pct = (value_b - value_a) / abs(value_a) * 100 if value_a else None
-            change = (value_b - value_a) * (1 if a["higher_is_better"] else -1)
-            status = "improved" if change > 0 else "regression" if change < 0 else "unchanged"
+            if numeric_a:
+                change = numeric_b - numeric_a
+                relative = change / abs(numeric_a) if math.isfinite(change) else (
+                    numeric_b / abs(numeric_a) - math.copysign(1, numeric_a)
+                )
+                delta_pct = finite_number(relative * 100)
+            if value_a == value_b:
+                status = "unchanged"
+            else:
+                status = "improved" if (value_b > value_a) == a["higher_is_better"] else "regression"
             if delta_pct is not None:
                 speedup_pct = abs(delta_pct) if status == "improved" else 0.0
                 regression_pct = abs(delta_pct) if status == "regression" else 0.0
@@ -227,6 +254,8 @@ class UiState:
 
     def __init__(self, cfg: UiConfig) -> None:
         self.cfg = cfg
+        self.request_token = secrets.token_urlsafe(32)
+        self._model_roots = _model_roots(cfg.data_dir)
         self._lock = threading.Lock()
         self._suite_lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
@@ -239,18 +268,11 @@ class UiState:
         try:
             profile = read_json_object(self.cfg.data_dir / "device_profile.json")
         except FileNotFoundError:
-            profile = read_json_object(self.cfg.data_dir / "inferpeak.json")
-        if self.cfg.device_index is not None:
-            selected = _cuda_device_identity(self.cfg.device_index)
-            for artifact in (trace, profile):
-                if artifact.get("backend") not in (None, "cuda"):
-                    raise ValueError("Roofline artifact backend does not match the selected CUDA device")
-                artifact_uuid = artifact.get("device_uuid")
-                if artifact_uuid and normalize_device_uuid(artifact_uuid) != selected["device_uuid"]:
-                    raise ValueError("Roofline artifact UUID does not match the selected CUDA device")
-                if not artifact_uuid and artifact.get("device_index", self.cfg.device_index) != self.cfg.device_index:
-                    raise ValueError("Roofline artifact device index does not match the selected CUDA device")
-            trace = trace | {"device_index": self.cfg.device_index, "backend": "cuda"}
+            profile, errors = _read_json_if_valid(self.cfg.data_dir / "inferpeak.json")
+            if profile is None:
+                if errors == ["missing"]:
+                    raise
+                raise ValueError("Inferpeak benchmark report failed validation")
         return attribute_ops_roofline(profile, trace)
 
     def save_snapshot(self, label: str) -> dict:
@@ -278,7 +300,7 @@ class UiState:
         for path in (self.cfg.data_dir / "history").glob("*.json"):
             try:
                 snapshot = read_json_object(path)
-                if snapshot["id"] == path.stem:
+                if snapshot["id"] == path.stem and all(isinstance(snapshot[key], str) for key in ("label", "timestamp")):
                     snapshots.append({key: snapshot[key] for key in ("id", "label", "timestamp")})
             except (FileNotFoundError, ValueError, KeyError):
                 continue
@@ -294,7 +316,7 @@ class UiState:
         ip_data, ip_errs = _read_json_if_valid(self.cfg.data_dir / "inferpeak.json")
         fr_data, fr_errs = _read_json_if_valid(self.cfg.data_dir / "fusionrt_bench.json")
         hw = collect_hardware_info(self.cfg.device_index or 0)
-        models = discover_public_models(self.cfg.data_dir)
+        models = discover_public_models(self.cfg.data_dir, roots=self._model_roots)
 
         with self._lock:
             selftest = self._last_selftest
@@ -394,17 +416,25 @@ class UiState:
             self._last_selftest = st
         return st
 
+    def _resolve_model(self, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Model path is required")
+        model = Path(value.strip()).resolve()
+        if not any(model.is_relative_to(root) for root in self._model_roots):
+            raise ValueError("Model path is outside the configured model roots")
+        if not model.is_file():
+            raise FileNotFoundError(f"Model file not found: {model}")
+        if is_gguf_projector(model):
+            raise ValueError("Select a GGUF language model instead of a multimodal projector")
+        return str(model)
+
     def chat_compare(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not self.cfg.fusionrt_exe:
             raise RuntimeError("fusionrt executable not found")
         prompt = str(payload.get("prompt", "")).strip()
         if not prompt:
             raise ValueError("Prompt cannot be empty")
-        model_path = str(payload.get("model_path", "")).strip()
-        if not model_path or not Path(model_path).exists():
-            raise FileNotFoundError(f"Model file not found: {model_path}")
-        if is_gguf_projector(Path(model_path)):
-            raise ValueError("Select a GGUF language model instead of a multimodal projector")
+        model_path = self._resolve_model(payload.get("model_path"))
 
         backend = str(payload.get("backend", "cuda"))
         if backend not in ("cuda", "vulkan"):
@@ -524,10 +554,7 @@ class UiState:
     def speed_race_sync(self, model_path: str) -> dict[str, Any]:
         if not self.cfg.fusionrt_exe:
             raise RuntimeError("fusionrt executable not found")
-        if not model_path or not Path(model_path).exists():
-            raise FileNotFoundError(f"Model file not found: {model_path}")
-        if is_gguf_projector(Path(model_path)):
-            raise ValueError("Select a GGUF language model instead of a multimodal projector")
+        model_path = self._resolve_model(model_path)
 
         runs: list[dict[str, Any]] = []
         prompt_toks, decode_toks, reps = "128", "64", "3"
@@ -631,34 +658,146 @@ class UiState:
         return result
 
 
-def make_handler(state: UiState) -> type[BaseHTTPRequestHandler]:
+class _RequestError(ValueError):
+    def __init__(self, status: HTTPStatus, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class _RequestReader(io.RawIOBase):
+    """Apply one receive budget even when buffered reads need many socket reads."""
+
+    def __init__(self, connection: socket.socket, deadline: float) -> None:
+        self.connection = connection
+        self.deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Request deadline exceeded")
+        self.connection.settimeout(remaining)
+        return self.connection.recv_into(buffer)
+
+
+def make_handler(
+    state: UiState, allowed_hosts: set[str], auth_token: str | None, scheme: str, request_timeout: float,
+) -> type[BaseHTTPRequestHandler]:
+    bearer = auth_token.encode("ascii") if auth_token is not None else None
+    basic = base64.b64encode(b"kernprobe:" + bearer) if bearer is not None else None
+    default_port = 443 if scheme == "https" else 80
+
     class Handler(BaseHTTPRequestHandler):
+        def __init__(self, request, client_address, server, deadline: float) -> None:
+            self.deadline = deadline
+            super().__init__(request, client_address, server)
+
+        def setup(self) -> None:
+            super().setup()
+            self.rfile.close()
+            self.rfile = io.BufferedReader(_RequestReader(self.connection, self.deadline))
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _send_json(self, code: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            body = json.dumps(payload, allow_nan=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if code == HTTPStatus.UNAUTHORIZED:
+                self.send_header("WWW-Authenticate", 'Basic realm="kernprobe"')
+                self.send_header("WWW-Authenticate", "Bearer")
             self.end_headers()
             self.wfile.write(body)
 
+        def _check_request(self, *, write: bool = False) -> None:
+            hosts = self.headers.get_all("Host", [])
+            port = self.server.server_port
+            authorities = {f"{host}:{port}" for host in allowed_hosts}
+            if port == default_port:
+                authorities.update(allowed_hosts)
+            if len(hosts) != 1 or hosts[0].lower() not in authorities:
+                raise _RequestError(HTTPStatus.FORBIDDEN, "Host is not allowed")
+            origins = self.headers.get_all("Origin", [])
+            authority = hosts[0].lower()
+            expected_origins = {f"{scheme}://{authority}"}
+            if port == default_port:
+                hostname = authority.removesuffix(f":{default_port}")
+                expected_origins.update({f"{scheme}://{hostname}", f"{scheme}://{hostname}:{default_port}"})
+            if origins and (len(origins) != 1 or origins[0].lower() not in expected_origins):
+                raise _RequestError(HTTPStatus.FORBIDDEN, "Origin does not match the WebUI")
+            if bearer is not None:
+                auth = self.headers.get_all("Authorization", [])
+                kind, _, token = auth[0].partition(" ") if len(auth) == 1 else ("", "", "")
+                expected = {"bearer": bearer, "basic": basic}.get(kind.lower())
+                if expected is None or not secrets.compare_digest(token.encode(), expected):
+                    raise _RequestError(HTTPStatus.UNAUTHORIZED, "WebUI authentication is required")
+            if write:
+                tokens = self.headers.get_all("X-Kernprobe-Token", [])
+                if len(tokens) != 1 or not secrets.compare_digest(tokens[0].encode(), state.request_token.encode()):
+                    raise _RequestError(HTTPStatus.FORBIDDEN, "Valid WebUI request token is required")
+
+        def _finish_read(self) -> None:
+            self.connection.settimeout(request_timeout)
+            if time.monotonic() >= self.deadline:
+                raise _RequestError(HTTPStatus.REQUEST_TIMEOUT, "Request deadline exceeded")
+
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            if len(self.headers.get_all("Content-Type", [])) != 1 or (
+                self.headers.get_content_type() != "application/json"
+            ):
+                raise _RequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Use Content-Type: application/json")
+            lengths = self.headers.get_all("Content-Length", [])
+            if "Transfer-Encoding" in self.headers or len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
+                raise _RequestError(HTTPStatus.BAD_REQUEST, "A single valid Content-Length is required")
+            size = lengths[0].lstrip("0") or "0"
+            if len(size) > len(str(_MAX_REQUEST_BYTES)) or int(size) > _MAX_REQUEST_BYTES:
+                raise _RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request body is too large")
+            length = int(size)
+            try:
+                raw = self.rfile.read(length)
+            except TimeoutError as exc:
+                self.connection.settimeout(request_timeout)
+                raise _RequestError(HTTPStatus.REQUEST_TIMEOUT, "Request body timed out") from exc
+            self._finish_read()
+            if len(raw) != length:
+                raise _RequestError(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+            body = loads_strict_json(raw.decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("Request body must be a JSON object")
+            return body
 
         def do_GET(self) -> None:
+            try:
+                self._finish_read()
+                self._check_request()
+            except _RequestError as exc:
+                self._send_json(exc.status, {"error": str(exc)})
+                return
             url = urlparse(self.path)
             path = url.path
             if path in ("/", "/index.html"):
                 html_path = STATIC_DIR / "index.html"
-                body = html_path.read_bytes()
+                nonce = secrets.token_urlsafe(18)
+                body = html_path.read_bytes().replace(_TOKEN_PLACEHOLDER, state.request_token.encode("ascii"))
+                body = body.replace(_NONCE_PLACEHOLDER, nonce.encode("ascii"))
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                    "img-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+                )
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -672,6 +811,9 @@ def make_handler(state: UiState) -> type[BaseHTTPRequestHandler]:
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Security-Policy", "sandbox allow-scripts")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -710,8 +852,9 @@ def make_handler(state: UiState) -> type[BaseHTTPRequestHandler]:
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
         def do_POST(self) -> None:
-            path = urlparse(self.path).path
             try:
+                self._check_request(write=True)
+                path = urlparse(self.path).path
                 body = self._read_json_body()
                 if path == "/api/history/save":
                     snapshot = state.save_snapshot(body.get("label", ""))
@@ -736,21 +879,94 @@ def make_handler(state: UiState) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/speed-race":
-                    model_path = str(body.get("model_path", ""))
+                    model_path = state._resolve_model(body.get("model_path"))
                     job_id = state.start_job("speed_race", lambda: state.speed_race_sync(model_path))
                     self._send_json(HTTPStatus.ACCEPTED, {"job_id": job_id})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
+            except _RequestError as exc:
+                self._send_json(exc.status, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"{type(exc).__name__}: {exc}"})
 
     return Handler
 
 
-def create_server(cfg: UiConfig, host: str = "127.0.0.1", port: int = 8765) -> tuple[ThreadingHTTPServer, UiState]:
+def _host_literal(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def create_server(
+    cfg: UiConfig, host: str = "127.0.0.1", port: int = 8765, *, auth_token: str | None = None,
+    tls_cert: str | Path | None = None, tls_key: str | Path | None = None,
+) -> tuple[ThreadingHTTPServer, UiState]:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    loopback = address.is_loopback if address is not None else host.lower() == "localhost"
+    if not loopback:
+        auth_token = auth_token if auth_token is not None else os.environ.get("KERNPROBE_UI_AUTH_TOKEN")
+        if not auth_token:
+            raise ValueError("Non-loopback WebUI binds require a bearer token in KERNPROBE_UI_AUTH_TOKEN")
+    if auth_token is not None and not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", auth_token):
+        raise ValueError("Invalid WebUI authentication token")
+    if bool(tls_cert) != bool(tls_key) or (not loopback or auth_token is not None) and not tls_cert:
+        raise ValueError("Authenticated and non-loopback WebUI binds require both --tls-cert and --tls-key")
+    tls = None
+    if tls_cert and tls_key:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(tls_cert, tls_key, password=lambda: "")
+    allowed_hosts = {_host_literal(host.lower())}
+    if host.lower() in {"", "localhost", "127.0.0.1", "0.0.0.0", "::"}:
+        allowed_hosts.update({"localhost", "127.0.0.1"})
+    if host == "::":
+        allowed_hosts.add("[::1]")
+    if public_host := os.environ.get("KERNPROBE_UI_ALLOWED_HOST"):
+        allowed_hosts.add(_host_literal(public_host.lower()))
+
+    request_timeout = _REQUEST_TIMEOUT_S
+    slots = threading.BoundedSemaphore(_MAX_HTTP_HANDLERS)
+
+    class Server(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if address is not None and address.version == 6 else socket.AF_INET
+
+        def process_request(self, request, client_address) -> None:
+            if not slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address) -> None:
+            deadline = time.monotonic() + request_timeout
+            try:
+                request.settimeout(request_timeout)
+                if tls is not None:
+                    try:
+                        request = tls.wrap_socket(request, server_side=True)
+                    except OSError:
+                        return
+                self.RequestHandlerClass(request, client_address, self, deadline)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass
+            except Exception:
+                self.handle_error(request, client_address)
+            finally:
+                try:
+                    self.shutdown_request(request)
+                finally:
+                    slots.release()
+
     state = UiState(cfg)
-    server = ThreadingHTTPServer((host, port), make_handler(state))
+    bind_host = "127.0.0.1" if host.lower() == "localhost" else host
+    handler = make_handler(state, allowed_hosts, auth_token, "https" if tls else "http", request_timeout)
+    server = Server((bind_host, port), handler)
     return server, state
 
 
@@ -759,14 +975,17 @@ def run_webui(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
+    *,
+    tls_cert: str | None = None,
+    tls_key: str | None = None,
 ) -> int:
-    server, _ = create_server(cfg, host=host, port=port)
+    server, _ = create_server(cfg, host=host, port=port, tls_cert=tls_cert, tls_key=tls_key)
     actual_port = server.server_address[1]
-    url = f"http://{host}:{actual_port}/"
+    url = f"{'https' if tls_cert else 'http'}://{_host_literal(host)}:{actual_port}/"
     print(f"kernprobe WebUI running at {url}")
     print(f"Data directory: {cfg.data_dir}")
     print("Press Ctrl+C to stop.")
-    if open_browser:
+    if open_browser and ipaddress.ip_address(server.server_address[0]).is_loopback:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()

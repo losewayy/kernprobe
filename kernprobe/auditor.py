@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import math
+import textwrap
+import zlib
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -356,34 +359,40 @@ def emit_repro_script(
     target_spec: str,
     ref_spec: str | None = None,
     audit_result: dict[str, Any] | None = None,
+    *,
+    reference_inputs: Sequence[torch.Tensor] | None = None,
 ) -> str:
     """Generate a minimal standalone Python repro script with embedded tensor shapes/strides/values."""
     tensor_lines = []
-    for idx, t in enumerate(shrunk_inputs):
-        cpu_t = t.detach().cpu()
-        numel = cpu_t.numel()
-        if numel <= 64:
-            data_repr = repr(cpu_t.to(torch.float64).reshape(-1).tolist())
-            tensor_lines.append(
-                f"    t{idx}_vals = torch.tensor({data_repr}, dtype=torch.float64, device=device).reshape({list(t.shape)})"
-            )
+    for idx, t in enumerate((*shrunk_inputs, *(reference_inputs or ()))):
+        dtype = str(t.dtype)
+        if t.numel():
+            cpu_t = t.detach().resolve_conj().resolve_neg().cpu()
+            raw = cpu_t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+            encoded = base64.b64encode(zlib.compress(raw)).decode("ascii")
+            tensor_lines.append(f"    t{idx}_vals = restore_values({list(t.shape)}, {dtype}, device,")
+            tensor_lines.extend(f"        {line!r}" for line in textwrap.wrap(encoded, width=76))
+            tensor_lines.append("    )")
         else:
+            tensor_lines.append(f"    t{idx}_vals = torch.empty({list(t.shape)}, dtype={dtype}, device=device)")
+        if t.stride() != torch.empty(t.shape, device="meta").stride():
             tensor_lines.append(
-                f"    t{idx}_vals = torch.randn({list(t.shape)}, dtype=torch.float64, device=device)"
+                f"    t{idx} = torch.empty_strided({list(t.shape)}, {list(t.stride())}, dtype={dtype}, device=device)"
             )
-        dtype_expr = f"torch.{str(t.dtype).replace('torch.', '')}"
-        if not t.is_contiguous():
-            # Preserve exact shape/stride via empty_strided + copy_
-            tensor_lines.append(
-                f"    t{idx} = torch.empty_strided({list(t.shape)}, {list(t.stride())}, dtype={dtype_expr}, device=device)"
-            )
-            tensor_lines.append(f"    t{idx}.copy_(t{idx}_vals.to({dtype_expr}))")
+            axes = ["0:1" if size > 1 and stride == 0 else ":" for size, stride in zip(t.shape, t.stride())]
+            view = f"[{', '.join(axes)}]" if "0:1" in axes else ""
+            tensor_lines.append(f"    t{idx}{view}.copy_(t{idx}_vals{view})")
         else:
-            tensor_lines.append(f"    t{idx} = t{idx}_vals.to({dtype_expr})")
+            tensor_lines.append(f"    t{idx} = t{idx}_vals")
 
     inputs_tuple = ", ".join(f"t{i}" for i in range(len(shrunk_inputs)))
+    if reference_inputs is None:
+        ref_args = ", ".join(f"t{i}_vals.to(torch.float64)" for i in range(len(shrunk_inputs)))
+    else:
+        ref_args = ", ".join(f"t{len(shrunk_inputs) + i}" for i in range(len(reference_inputs)))
     ref_lines = (
-        f"    ref_fn = load_callable({ref_spec!r})\n    ref_out = ref_fn({', '.join(f't{i}_vals' for i in range(len(shrunk_inputs)))})"
+        f"    ref_fn = load_callable({ref_spec!r})\n"
+        f"    ref_out = ref_fn({ref_args})"
         if ref_spec
         else "    # Compare against your FP64 reference implementation\n    ref_out = None"
     )
@@ -396,20 +405,26 @@ def emit_repro_script(
         )
 
     return (
-        f'"""Minimal auto-shrunk reproducer for {case_name}."""\n'
+        f"{f'Minimal auto-shrunk reproducer for {case_name}.'!r}\n"
         f"{summary}"
+        "import base64\n"
+        "import zlib\n\n"
         "import torch\n"
         "from kernprobe.runners import load_callable\n"
         "from kernprobe.auditor import audit_tensors\n\n"
+        "def restore_values(shape, dtype, device, encoded):\n"
+        "    # Preserve the original bits, including special floats and wide integers.\n"
+        "    raw = bytearray(zlib.decompress(base64.b64decode(encoded)))\n"
+        "    return torch.frombuffer(raw, dtype=dtype).reshape(shape).to(device)\n\n"
         "def main():\n"
         "    device = 'cuda' if torch.cuda.is_available() else 'cpu'\n"
         "    torch.manual_seed(0)\n"
         + "\n".join(tensor_lines)
         + "\n"
-        + f"    target_fn = load_callable({target_spec!r})\n"
-        + f"    out = target_fn({inputs_tuple})\n"
         + ref_lines
         + "\n"
+        + f"    target_fn = load_callable({target_spec!r})\n"
+        + f"    out = target_fn({inputs_tuple})\n"
         + "    if ref_out is not None:\n"
         + "        res = audit_tensors(out, ref_out.to(torch.float64))\n"
         + "        print(res)\n"

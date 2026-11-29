@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 import importlib
 import importlib.util
-import json
 import os
 import shutil
 import subprocess
@@ -18,6 +17,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import torch
 
+from kernprobe.schema import read_json_object
 from kernprobe.timing import parse_vulkan_timestamp_output
 
 
@@ -303,22 +303,21 @@ class ExternalCliRunner:
         iters: int = 20,
         timeout_s: float = 60.0,
     ) -> dict[str, Any]:
-        """Execute external runner using temp .npy input/output files and parse JSON + timestamps."""
+        """Exchange zero or one NumPy-compatible tensor with the external CLI."""
+        if len(inputs) > 1:
+            raise ValueError("External CLI runner accepts at most one input tensor")
+        if inputs and inputs[0].dtype == torch.bfloat16:
+            raise ValueError("External CLI runner does not support bfloat16 inputs in .npy files")
         with tempfile.TemporaryDirectory(prefix="kernprobe_cli_") as tmpdir:
             tmp = Path(tmpdir)
-            input_paths: list[str] = []
-            for idx, t in enumerate(inputs):
-                p = tmp / f"in_{idx}.npy"
-                arr = t.detach().cpu().numpy()
-                np.save(p, arr)
-                input_paths.append(str(p))
-
             out_npy = tmp / "out.npy"
             out_json = tmp / "report.json"
 
             cmd = [self.executable, *self.base_args, *extra_args]
-            if input_paths:
-                cmd.extend(["--input", input_paths[0]])
+            if inputs:
+                input_path = tmp / "in_0.npy"
+                np.save(input_path, inputs[0].detach().cpu().numpy())
+                cmd.extend(["--input", str(input_path)])
             cmd.extend(["--output", str(out_npy), "--json", str(out_json), "--iters", str(iters)])
 
             proc = subprocess.run(
@@ -333,9 +332,8 @@ class ExternalCliRunner:
 
             meta: dict[str, Any] = {}
             if out_json.exists():
-                raw_json = out_json.read_text(encoding="utf-8")
-                meta = json.loads(raw_json)
-                timing_stats = parse_vulkan_timestamp_output(raw_json)
+                meta = read_json_object(out_json)
+                timing_stats = parse_vulkan_timestamp_output(meta)
             else:
                 timing_stats = parse_vulkan_timestamp_output(proc.stdout)
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from kernprobe.device import normalize_device_uuid
+from kernprobe.device import artifact_device_uuid, normalize_device_uuid
 from kernprobe.model_files import is_gguf_projector
 from kernprobe.schema import has_valid_timing, read_json_object, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
@@ -100,7 +100,7 @@ def _cuda_environment(device: dict) -> dict[str, str]:
 
 def _check_profile_device(profile: dict, device: dict) -> None:
     if profile.get("schema_version") != "device_profile.v1" or (
-        normalize_device_uuid(profile.get("device_uuid")) != device["device_uuid"]
+        artifact_device_uuid(profile) != device["device_uuid"]
         or any(profile.get(key) != device[key] for key in ("backend", "device_index", "device_name"))
     ):
         raise ValueError(f"Device profile identity does not match CUDA device {device['device_index']}")
@@ -109,7 +109,7 @@ def _check_profile_device(profile: dict, device: dict) -> None:
 def cuda_launch_environment(device_index: int | None, profile_path: Path | None = None) -> dict[str, str] | None:
     profile = read_json_object(profile_path) if profile_path is not None else None
     if device_index is None:
-        if not profile or not profile.get("device_uuid"):
+        if not profile or not artifact_device_uuid(profile):
             return None
         device_index = profile.get("device_index")
     device = _cuda_device_identity(device_index)
@@ -144,16 +144,18 @@ def run_suite_ops_trace(exe: Path, out_dir: Path, device_index: int | None = Non
         if proc.returncode != 0:
             raise RuntimeError(f"fusionrt run failed ({proc.returncode}): {proc.stderr or proc.stdout[-400:]}")
         result = read_json_object(trace)
-        if not isinstance(result.get("ops"), list) or not result["ops"]:
+        if not isinstance(result.get("ops"), list) or not result["ops"] or not all(isinstance(op, dict) for op in result["ops"]):
             raise ValueError("fusionrt did not produce operator timings")
         # fusionrt uses ordinal 0 in the child. The UUID mask makes that the only visible GPU.
-        child_device = device | {"device_index": 0}
-        for field, expected in child_device.items():
-            if field in result:
-                actual = normalize_device_uuid(result[field]) if field == "device_uuid" else result[field]
-                if actual != expected:
-                    raise ValueError(f"fusionrt trace has conflicting device identity ({field})")
-        trace.write_text(json.dumps(result | device, indent=2) + "\n", encoding="utf-8")
+        if result.get("device_index", 0) != 0 or artifact_device_uuid(result) not in (None, device["device_uuid"]):
+            raise ValueError("fusionrt trace has conflicting CUDA device identity")
+        if result.get("backend") not in (None, "cuda") or any(op.get("backend") not in (None, "cuda") for op in result["ops"]):
+            raise ValueError("fusionrt trace has conflicting CUDA backend")
+        result.pop("uuid", None)
+        trace.write_text(
+            json.dumps(result | device, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8", newline="\n",
+        )
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         trace.unlink(missing_ok=True)
         raise

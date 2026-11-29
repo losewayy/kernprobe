@@ -76,6 +76,16 @@ class TestRunners(unittest.TestCase):
         res = audit_tensors(out, x.to(torch.float64) * 2.0)
         self.assertTrue(res["passed"], res)
 
+    def test_external_cli_rejects_multiple_inputs_and_bfloat16_before_launch(self) -> None:
+        runner = ExternalCliRunner("unused")
+        tensor = torch.ones(2)
+        with patch("kernprobe.runners.subprocess.run") as launch:
+            with self.assertRaisesRegex(ValueError, "at most one input tensor"):
+                runner.run([tensor, tensor])
+            with self.assertRaisesRegex(ValueError, "does not support bfloat16"):
+                runner.run([tensor.to(torch.bfloat16)])
+            launch.assert_not_called()
+
     def test_external_vulkan_cli_runner(self) -> None:
         exe = ensure_vulkan_probe_exe()
         if exe is None:
@@ -86,6 +96,21 @@ class TestRunners(unittest.TestCase):
         self.assertEqual(res["timing"]["samples_count"], 10)
         aud = audit_tensors(res["output"], x.to(torch.float64) * 2.0 + 1.0, target_dtype_label="fp32")
         self.assertTrue(aud["passed"], aud)
+
+    def test_external_cli_rejects_nonfinite_metadata_from_file_or_stdout(self) -> None:
+        for source in ("file", "stdout"):
+            for value in ("NaN", "Infinity", "-Infinity", "1e999"):
+                with self.subTest(source=source, value=value):
+                    raw = '{"samples_us":[1,2],"extra":' + value + "}"
+
+                    def run(args, **kwargs):
+                        if source == "file":
+                            Path(args[args.index("--json") + 1]).write_text(raw, encoding="utf-8")
+                        return subprocess.CompletedProcess(args, 0, raw if source == "stdout" else "", "")
+
+                    with patch("kernprobe.runners.subprocess.run", side_effect=run):
+                        with self.assertRaisesRegex(ValueError, "Non-finite JSON"):
+                            ExternalCliRunner("unused").run()
 
 
 if __name__ == "__main__":

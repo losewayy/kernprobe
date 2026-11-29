@@ -8,7 +8,10 @@ import math
 from pathlib import Path
 from typing import Any
 
-SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "bench_report.v1.json"
+_PACKAGE_DIR = Path(__file__).resolve().parent
+SCHEMA_PATH = _PACKAGE_DIR / "schemas" / "bench_report.v1.json"
+if not SCHEMA_PATH.is_file():
+    SCHEMA_PATH = _PACKAGE_DIR.parent / "schemas" / "bench_report.v1.json"
 
 
 def has_valid_timing(entry: dict[str, Any]) -> bool:
@@ -16,11 +19,39 @@ def has_valid_timing(entry: dict[str, Any]) -> bool:
     if not isinstance(timing, dict):
         return False
     count, median = timing.get("samples_count"), timing.get("median")
-    return _is_int(count) and count > 0 and _is_num(median) and math.isfinite(median) and median > 0
+    number = finite_number(median)
+    return _is_int(count) and count > 0 and number is not None and number > 0
+
+
+def finite_number(value: object) -> float | None:
+    """Return a finite binary64 value for a JSON number."""
+    if type(value) in (int, float):
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if math.isfinite(number):
+            return number
+    return None
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant: {value}")
+
+
+def _parse_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite JSON number: {value}")
+    return number
+
+
+def loads_strict_json(raw: str | bytes) -> Any:
+    return json.loads(raw, parse_constant=_reject_json_constant, parse_float=_parse_json_float)
 
 
 def read_json_object(path: Path | str) -> dict[str, Any]:
-    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    data = loads_strict_json(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected a JSON object in {path}")
     return data

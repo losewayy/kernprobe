@@ -302,15 +302,12 @@
   .dev-matrix td:first-child { overflow-wrap: anywhere; }
   .device-name { font-weight: 600; }
   .device-name + .meta { font-size: 11px; }
-  .bw-track, .bw-fill, .util-track, .util-fill { border-radius: 999px; }
-  .bw-track, .util-track { background: var(--paper-dim); overflow: hidden; }
+  .bw-track, .bw-fill { border-radius: 999px; }
+  .bw-track { background: var(--paper-dim); overflow: hidden; }
   .bw-track { width: min(100%, 145px); height: 5px; margin-top: 6px; }
-  .bw-fill, .util-fill { height: 100%; background: var(--ink-3); }
+  .bw-fill { height: 100%; background: var(--ink-3); }
   .bw-fill.cuda { background: var(--signal); }
   .bw-fill.vk { background: var(--ink); }
-  .utilization { display: inline-grid; justify-items: end; gap: 4px; }
-  .util-track { width: 64px; height: 5px; }
-  .util-fill { display: block; background: var(--moss); }
 
   .svg-box { position: relative; background: var(--inset); }
   .svg-box svg { width: 100%; height: auto; display: block; min-width: 430px; }
@@ -751,7 +748,7 @@
       <div class="table-wrap scroll-table" tabindex="0" role="region" aria-label="算子 Roofline 瓶颈排行">
         <table class="data-tbl">
           <thead>
-            <tr><th>算子</th><th>瓶颈</th><th>内存层级</th><th class="num">总耗时</th><th class="num">耗时占比</th><th class="num">单次耗时</th><th class="num">等效 GB/s</th><th class="num">带宽参考占比</th><th class="num">实测 TFLOP/s</th><th class="num">FLOP/B</th><th class="num">实测 / 上限</th><th class="num">跟踪内提速</th></tr>
+            <tr><th>算子</th><th>瓶颈</th><th>内存参考</th><th class="num">总耗时</th><th class="num">耗时占比</th><th class="num">单次耗时</th><th class="num">等效 GB/s</th><th class="num">带宽参考占比</th><th class="num">等效 TFLOP/s</th><th class="num">FLOP/B</th><th class="num">模型参考耗时 / CUDA 事件耗时</th><th class="num">跟踪内提速</th></tr>
           </thead>
           <tbody id="roofline-tbody"></tbody>
         </table>
@@ -850,17 +847,28 @@
   </footer>
 </div>
 
-<script>
+<script nonce="__KERNPROBE_SCRIPT_NONCE__">
 (() => {
   "use strict";
+  const REQUEST_TOKEN = "__KERNPROBE_REQUEST_TOKEN__";
   let APP_STATE = null;
   let ACTIVE_SUITE = "all";
   let historyDiffRequest = 0;
 
   const $ = (id) => document.getElementById(id);
-  const fmt = (n, d = 1) => (n === null || n === undefined || Number.isNaN(Number(n))) ? "-" : Number(n).toFixed(d);
-  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+  const fmt = (n, d = 1) => Number.isFinite(n) ? n.toFixed(d) : "-";
   const mib = (bytes) => `${Number((bytes / 1024 ** 2).toFixed(2))} MiB`;
+
+  function element(tag, className, ...children) {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.append(...children);
+    return node;
+  }
+
+  function metricLabel(label, value, valueClass = "") {
+    return element("span", "", `${label} `, element("b", valueClass, value));
+  }
 
   function setStatus(id, kind, msg) {
     const el = $(id);
@@ -870,7 +878,7 @@
   }
 
   async function apiGet(url) {
-    const r = await fetch(url, { cache: "no-store" });
+    const r = await fetch(url, { cache: "no-store", credentials: "same-origin" });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return await r.json();
   }
@@ -878,7 +886,8 @@
   async function apiPost(url, body) {
     const r = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Kernprobe-Token": REQUEST_TOKEN },
       body: JSON.stringify(body || {})
     });
     const data = await r.json();
@@ -917,7 +926,7 @@
     const host = $(containerId);
     host.replaceChildren();
     if (!items || !items.length) {
-      host.innerHTML = `<div class="empty-well">${esc(emptyMsg || "暂无数据")}</div>`;
+      host.replaceChildren(element("div", "empty-well", emptyMsg || "暂无数据"));
       return;
     }
     const W = 560, rowH = 36, padT = 12;
@@ -951,10 +960,10 @@
       reportedL2Bytes > 0 ? `标称 L2 ${mib(reportedL2Bytes)}` : null,
     ].filter(Boolean).join(" · ");
     host.replaceChildren();
-    tip.innerHTML = '<span>悬停或聚焦数据点查看实测带宽</span><span class="mono">GB/s</span>';
+    tip.replaceChildren(element("span", "", "悬停或聚焦数据点查看实测带宽"), element("span", "mono", "GB/s"));
     tip.hidden = !points || points.length < 2;
     if (tip.hidden) {
-      host.innerHTML = '<div class="empty-well">暂无缓存阶梯数据</div>';
+      host.replaceChildren(element("div", "empty-well", "暂无缓存阶梯数据"));
       return;
     }
 
@@ -1053,7 +1062,10 @@
         "aria-label": `${point.label}，${fmt(point.value, 1)} GB/s`
       });
       const showReadout = () => {
-        tip.innerHTML = `<span>工作集大小 <b class="mono">${esc(point.label)}</b></span><span class="chart-readout">实测带宽 <b>${fmt(point.value, 1)} GB/s</b></span>`;
+        tip.replaceChildren(
+          element("span", "", "工作集大小 ", element("b", "mono", point.label)),
+          element("span", "chart-readout", "实测带宽 ", element("b", "", `${fmt(point.value, 1)} GB/s`))
+        );
       };
       hit.addEventListener("mouseenter", showReadout);
       hit.addEventListener("focus", showReadout);
@@ -1071,7 +1083,7 @@
     const host = $(containerId);
     host.replaceChildren();
     if (!pairs || !pairs.length) {
-      host.innerHTML = '<div class="empty-well">未加载 fusionrt 优化数据，请在顶部点击「重跑全套体检」</div>';
+      host.replaceChildren(element("div", "empty-well", "未加载 fusionrt 优化数据，请在顶部点击「重跑全套体检」"));
       return;
     }
     const W = 1100, rowH = 34, padT = 37;
@@ -1111,22 +1123,23 @@
     const gpu0 = devs.find((d) => d.backend === "cuda") || devs[0];
     const drv = nvml.driver_version || (gpu0 && gpu0.driver_version) || "-";
 
-    const ticker = [`<span class="hw-device">${esc(gpu0 ? gpu0.name : "GPU")}</span>`, `<span>DRV <b>${esc(drv)}</b></span>`];
+    const ticker = [element("span", "hw-device", gpu0?.name ?? "GPU"), metricLabel("DRV", drv)];
     if (nvml.temp_c_start !== undefined) {
-      ticker.push(`<span>TEMP <b>${nvml.temp_c_start}°C</b></span>`, `<span>CLOCK <b>${nvml.sm_clock_mhz_start || "-"}MHz</b></span>`, `<span>PWR <b>${fmt(nvml.power_w_avg, 1)}W</b></span>`);
+      ticker.push(metricLabel("TEMP", `${fmt(nvml.temp_c_start, 0)}°C`),
+        metricLabel("CLOCK", `${fmt(nvml.sm_clock_mhz_start, 0)}MHz`), metricLabel("PWR", `${fmt(nvml.power_w_avg)}W`));
     }
-    $("hw-ticker").innerHTML = ticker.join("");
+    $("hw-ticker").replaceChildren(...ticker);
 
-    const ipOk = state.inferpeak && state.inferpeak.valid;
-    const frOk = state.fusionrt && state.fusionrt.valid;
-    const stamps = [
-      `<span class="stamp ${ipOk ? "ok" : "warn"}">inferpeak ${ipOk ? "VALID" : "MISSING"}</span>`,
-      `<span class="stamp ${frOk ? "ok" : "warn"}">fusionrt ${frOk ? "VALID" : "MISSING"}</span>`,
-    ];
+    const stamps = ["inferpeak", "fusionrt"].map((tool) => {
+      const report = state[tool];
+      const status = report?.valid ? "VALID" : report?.errors?.[0] === "missing" ? "MISSING" : "INVALID";
+      return element("span", `stamp ${report?.valid ? "ok" : "warn"}`, `${tool} ${status}`);
+    });
     if (state.selftest) {
-      stamps.push(`<span class="stamp ${state.selftest.all_passed ? "ok" : "err"}">selftest ${state.selftest.passed}/${state.selftest.total}</span>`);
+      stamps.push(element("span", `stamp ${state.selftest.all_passed ? "ok" : "err"}`,
+        `selftest ${state.selftest.passed}/${state.selftest.total}`));
     }
-    $("top-stamps").innerHTML = stamps.join("");
+    $("top-stamps").replaceChildren(...stamps);
     $("colophon-left").textContent = `DATA DIR: ${state.data_dir}`;
   }
 
@@ -1154,7 +1167,7 @@
     const cpuCores = state.hardware?.host?.cpu_cores ?? ipReport?.hardware?.host?.cpu_cores;
     $("device-desc").textContent = `GPU 与${cpuCores ? ` ${cpuCores} 线程 CPU` : "多核 CPU"} 的实测带宽`;
 
-    $("hero-figures").innerHTML = [
+    const figures = [
       {
         label: "CUDA 显存带宽",
         num: cudaDev && cudaDev.peak_bandwidth_gbps ? fmt(cudaDev.peak_bandwidth_gbps, 1) : "-",
@@ -1176,36 +1189,35 @@
       },
       {
         label: "基准通过数",
-        num: summary ? `${summary.passed}/${summary.total_cases}` : "-",
-        status: summary?.overall_status.toUpperCase(),
+        num: summary ? `${summary.passed ?? "-"}/${summary.total_cases ?? "-"}` : "-",
+        status: summary?.overall_status?.toUpperCase(),
         sub: state.selftest ? `排雷自检 ${state.selftest.passed}/${state.selftest.total} 命中` : [...new Set(devs.map((d) => d.backend.toUpperCase()))].join(" / ")
       }
-    ].map((f) => `
-      <div class="fig">
-        <div class="fig-label">${f.label}</div>
-        <div class="fig-num ${f.tone || ""}">${f.num}${f.status ? `<span class="stamp ${f.status === "PASS" ? "ok" : "err"}">${esc(f.status)}</span>` : f.unit ? `<span class="unit">${f.unit}</span>` : ""}</div>
-        <div class="fig-sub">${esc(f.sub)}</div>
-      </div>
-    `).join("");
+    ].map((f) => {
+      const number = element("div", `fig-num ${f.tone || ""}`, f.num);
+      if (f.status) number.append(element("span", `stamp ${f.status === "PASS" ? "ok" : "err"}`, f.status));
+      else if (f.unit) number.append(element("span", "unit", f.unit));
+      return element("div", "fig", element("div", "fig-label", f.label), number, element("div", "fig-sub", f.sub));
+    });
+    $("hero-figures").replaceChildren(...figures);
 
     const maxBw = Math.max(...devs.map((d) => d.peak_bandwidth_gbps || 0), 1);
-    $("dev-tbody").innerHTML = devs.map((d) => {
+    const deviceRows = devs.map((d) => {
       const bw = d.peak_bandwidth_gbps || 0;
       const pct = Math.min(100, Math.round((bw / maxBw) * 100));
       const cls = d.backend === "cuda" ? "cuda" : (d.backend === "vulkan" ? "vk" : "");
-      return `
-        <tr>
-          <td>
-            <div class="device-name">${esc(d.name)}</div>
-            <div class="mono meta">${esc(d.backend)}:${d.index} · ${esc(d.runtime_version || d.driver_version || "-")}</div>
-            <div class="bw-track"><div class="bw-fill ${cls}" style="width:${pct}%;"></div></div>
-          </td>
-          <td class="num mono"><b>${bw ? fmt(bw, 1) : "-"}</b><div style="font-size:10.5px;color:var(--ink-3);">GB/s</div></td>
-          <td class="num mono">${d.peak_tflops_fp16 ? fmt(d.peak_tflops_fp16, 2) : "-"}</td>
-          <td class="num mono">${d.l2_cache_bytes ? fmt(d.l2_cache_bytes / (1024 * 1024), 0) + " MB" : "-"}</td>
-        </tr>
-      `;
-    }).join("");
+      const fill = element("div", `bw-fill ${cls}`);
+      fill.style.width = `${pct}%`;
+      const unit = element("div", "meta", "GB/s");
+      return element("tr", "",
+        element("td", "", element("div", "device-name", d.name),
+          element("div", "mono meta", `${d.backend}:${d.index} · ${d.runtime_version || d.driver_version || "-"}`),
+          element("div", "bw-track", fill)),
+        element("td", "num mono", element("b", "", fmt(bw || null)), unit),
+        element("td", "num mono", fmt(d.peak_tflops_fp16, 2)),
+        element("td", "num mono", d.l2_cache_bytes ? `${fmt(d.l2_cache_bytes / 1024 ** 2, 0)} MB` : "-"));
+    });
+    $("dev-tbody").replaceChildren(...deviceRows);
 
     const cachePts = cacheRows.map((b) => ({
         label: b.id.split(".").at(-1),
@@ -1228,7 +1240,7 @@
     const gemmSize = gemm[0]?.[0].split(".").at(-1).replaceAll("x", "×");
     $("gemm-title").textContent = `矩阵乘算力对比 (GEMM${gemmSize ? ` ${gemmSize}` : ""})`;
     renderDotBars("svg-gemm", gemm.map(([id, label, color]) => ({
-      label, value: bmMap[id].metrics.achieved_tflops || 0, color
+      label, value: bmMap[id].metrics?.achieved_tflops || 0, color
     })), " TFLOP/s", "暂无 GEMM 数据");
 
     const gemv = [
@@ -1242,7 +1254,7 @@
     const gemvSize = gemv[0]?.[0].split(".").at(-1).replaceAll("x", "×");
     $("gemv-title").textContent = `单字解码等效带宽 (GEMV${gemvSize ? ` ${gemvSize}` : ""})`;
     renderDotBars("svg-gemv", gemv.map(([id, label, color]) => ({
-      label, value: bmMap[id].metrics.achieved_bandwidth_gbps || 0, color
+      label, value: bmMap[id].metrics?.achieved_bandwidth_gbps || 0, color
     })), " GB/s", "暂无 GEMV 数据");
   }
 
@@ -1253,9 +1265,9 @@
     const sel = $("chat-model");
     const prev = sel.value;
     const models = state.models || [];
-    sel.innerHTML = models.length
-      ? models.map((m) => `<option value="${esc(m.path)}">${esc(m.name)} (${m.size_mb} MB)</option>`).join("")
-      : `<option value="">未发现模型</option>`;
+    sel.replaceChildren(...(models.length
+      ? models.map((m) => new Option(`${m.name} (${m.size_mb} MB)`, m.path))
+      : [new Option("未发现模型", "")]));
     if (prev && models.some((m) => m.path === prev)) sel.value = prev;
 
     const t = state.tools || {};
@@ -1290,15 +1302,16 @@
       color: colOf(r),
     })), " tok/s");
 
-    $("race-tbody").innerHTML = runs.map((r) => `
-      <tr>
-        <td class="mono">${esc(r.engine + graphOf(r))}<div class="meta">${r.prompt_kind === "natural_text" ? "自然文本参考" : "合成 token"} · pp${esc(r.pp ?? "-")} / tg${esc(r.tg ?? "-")} · ${esc(r.reps ?? "-")} 次</div></td>
-        <td class="num mono"><b>${fmt(r.decode_tok_per_s, 1)}</b></td>
-        <td class="num mono">${fmt(r.prefill_tok_per_s, 1)}</td>
-        <td class="num mono">${r.prefill_ms !== null && r.prefill_ms !== undefined ? fmt(r.prefill_ms, 2) + " ms" : "-"}</td>
-        <td class="num mono">${r.decode_ms !== null && r.decode_ms !== undefined ? fmt(r.decode_ms, 2) + " ms" : "-"}</td>
-      </tr>
-    `).join("");
+    $("race-tbody").replaceChildren(...runs.map((r) => {
+      const promptKind = r.prompt_kind === "natural_text" ? "自然文本参考" : "合成 token";
+      const meta = `${promptKind} · pp${r.pp ?? "-"} / tg${r.tg ?? "-"} · ${r.reps ?? "-"} 次`;
+      return element("tr", "",
+        element("td", "mono", r.engine + graphOf(r), element("div", "meta", meta)),
+        element("td", "num mono", element("b", "", fmt(r.decode_tok_per_s))),
+        element("td", "num mono", fmt(r.prefill_tok_per_s)),
+        element("td", "num mono", r.prefill_ms == null ? "-" : `${fmt(r.prefill_ms, 2)} ms`),
+        element("td", "num mono", r.decode_ms == null ? "-" : `${fmt(r.decode_ms, 2)} ms`));
+    }));
   }
 
   function renderTab3(state) {
@@ -1311,7 +1324,7 @@
 
     if (report && report.summary) {
       $("fusionrt-meta-line").textContent = `${report.generated_at} · 同卡实测基线与优化对照`;
-      $("fusionrt-summary-tag").textContent = `${report.summary.passed}/${report.summary.total_cases} ${report.summary.overall_status.toUpperCase()}`;
+      $("fusionrt-summary-tag").textContent = `${report.summary.passed ?? "-"}/${report.summary.total_cases ?? "-"} ${report.summary.overall_status?.toUpperCase() ?? ""}`;
     }
 
     const pairs = bms
@@ -1329,26 +1342,28 @@
     renderDumbbellChart("svg-dumbbell", pairs);
 
     const rows = ACTIVE_SUITE === "all" ? bms : bms.filter((b) => b.suite === ACTIVE_SUITE);
-    const grp = { fusions: "FUSION", blocks: "BLOCK", vulkan: "VULKAN" };
-    $("fusionrt-tbody").innerHTML = rows.map((b) => {
+    const grp = new Map([["fusions", "FUSION"], ["blocks", "BLOCK"], ["vulkan", "VULKAN"]]);
+    const benchmarkRows = rows.map((b) => {
       const m = b.metrics || {};
       const t = b.timing || {};
       const bw = m.achieved_bandwidth_gbps ? `${fmt(m.achieved_bandwidth_gbps, 1)} GB/s` : "-";
       const ceil = m.theoretical_ceiling_pct ? ` (${fmt(m.theoretical_ceiling_pct, 1)}%)` : "";
       const spd = m.speedup_vs_baseline
-        ? `<span class="stamp ${m.speedup_vs_baseline > 1 ? "ok" : m.speedup_vs_baseline < 1 ? "err" : ""}">${fmt(m.speedup_vs_baseline, 2)}×</span>`
+        ? element("span", `stamp ${m.speedup_vs_baseline > 1 ? "ok" : m.speedup_vs_baseline < 1 ? "err" : ""}`,
+          `${fmt(m.speedup_vs_baseline, 2)}×`)
         : "-";
-      return `
-        <tr>
-          <td class="mono nowrap">${grp[b.suite] || esc(b.suite)}</td>
-          <td class="mono">${esc(b.id)}</td>
-          <td class="num mono nowrap">${fmt(t.median, 4)} ${esc(t.unit || "ms")}</td>
-          <td class="num mono nowrap">${bw}${ceil}</td>
-          <td class="mono" style="color:var(--ink-3);">${esc(m.baseline_id || "-")}</td>
-          <td class="num nowrap">${spd}</td>
-        </tr>
-      `;
-    }).join("") || `<tr><td colspan="6" style="text-align:center;color:var(--ink-3);">暂无融合基准数据</td></tr>`;
+      return element("tr", "",
+        element("td", "mono nowrap", grp.get(b.suite) || b.suite),
+        element("td", "mono", b.id),
+        element("td", "num mono nowrap", `${fmt(t.median, 4)} ${t.unit || "ms"}`),
+        element("td", "num mono nowrap", bw + ceil),
+        element("td", "mono meta", m.baseline_id || "-"),
+        element("td", "num nowrap", spd));
+    });
+    const empty = element("td", "meta", "暂无融合基准数据");
+    empty.colSpan = 6;
+    empty.style.textAlign = "center";
+    $("fusionrt-tbody").replaceChildren(...(benchmarkRows.length ? benchmarkRows : [element("tr", "", empty)]));
 
     if (state.selftest) renderSelftest(state.selftest);
   }
@@ -1380,15 +1395,15 @@
       "vulkan_oob_write": "Vulkan 越界写",
       "vulkan_integration": "Vulkan 计时/精度核对",
     };
-    $("selftest-tbody").innerHTML = (st.results || []).map((r) => `
-      <tr>
-        <td class="mono">${esc(r.id)}</td>
-        <td>${esc(faultCn[r.fault_class] || r.fault_class)} <span class="mono" style="color:var(--ink-3);font-size:11px;">(${esc(r.fault_class)})</span></td>
-        <td class="mono nowrap">${esc(r.backend)}</td>
-        <td class="nowrap"><span class="stamp ${r.passed ? "ok" : "err"}">${r.passed ? "PASS" : "FAIL"}</span></td>
-        <td class="mono details-col" style="font-size:11.5px;color:var(--ink-2);">${esc(formatDetails(r.details))}</td>
-      </tr>
-    `).join("");
+    $("selftest-tbody").replaceChildren(...(st.results || []).map((r) =>
+      element("tr", "",
+        element("td", "mono", r.id),
+        element("td", "", `${faultCn[r.fault_class] || r.fault_class} `,
+          element("span", "mono meta", `(${r.fault_class})`)),
+        element("td", "mono nowrap", r.backend),
+        element("td", "nowrap", element("span", `stamp ${r.passed ? "ok" : "err"}`, r.passed ? "PASS" : "FAIL")),
+        element("td", "mono details-col", formatDetails(r.details)))
+    ));
   }
 
   async function refreshState() {
@@ -1406,7 +1421,7 @@
   }
 
   async function optionalReport(url) {
-    const response = await fetch(url, { cache: "no-store" });
+    const response = await fetch(url, { cache: "no-store", credentials: "same-origin" });
     return response.ok ? await response.json() : null;
   }
 
@@ -1421,9 +1436,9 @@
       ["MMQ 切换点 M", p.mmq_crossover_m],
       ["最快 GEMV 配置", geometry && typeof geometry === "object" ? formatDetails(geometry) : geometry],
     ];
-    $("profile-metrics").innerHTML = fields.map(([label, value]) =>
-      `<div><dt class="field-lbl">${label}</dt><dd class="mono">${esc(value ?? "—")}</dd></div>`
-    ).join("");
+    $("profile-metrics").replaceChildren(...fields.map(([label, value]) =>
+      element("div", "", element("dt", "field-lbl", label), element("dd", "mono", value ?? "—"))
+    ));
   }
 
   function renderRoofline(result) {
@@ -1434,31 +1449,31 @@
     estimate.textContent = result.ops[0]?.estimate_note ?? "";
     estimate.hidden = !estimate.textContent;
     const limits = { launch: ["启动", ""], bandwidth: ["带宽", ""], compute: ["计算", "sig"] };
-    const tiers = { l2_candidate: ["L2 候选", "sig"], hbm: ["HBM 主导", ""] };
+    const tiers = { l2_candidate: ["L2 候选", "sig"], hbm: ["HBM 参考", ""], ram: ["RAM 参考", ""] };
     const percent = (n) => n == null ? "—" : `${fmt(n)}%`;
-    $("roofline-tbody").innerHTML = result.ops.map((op) => {
+    const memory = result.backend === "cpu" ? "RAM" : "HBM";
+    const rows = result.ops.map((op) => {
       const [limit, tone] = limits[op.bottleneck] ?? ["—", ""];
       const [tier, tierTone] = tiers[op.memory_tier] ?? ["—", ""];
-      const ceiling = Math.max(0, Math.min(100, Number(op.ceiling_pct)));
-      return `
-        <tr>
-          <td class="mono">${esc(op.name)}</td>
-          <td><span class="stamp ${tone}">${limit}</span></td>
-          <td class="nowrap"><span class="stamp ${tierTone}">${tier}</span></td>
-          <td class="num mono nowrap">${fmt(op.total_ms, 3)} ms</td>
-          <td class="num mono">${percent(op.time_share_pct)}</td>
-          <td class="num mono nowrap">${fmt(op.avg_us, 2)} µs</td>
-          <td class="num mono">${fmt(op.achieved_gbps, 2)}</td>
-          <td class="num mono nowrap">HBM ${percent(op.hbm_bandwidth_pct)}${op.l2_bandwidth_pct == null ? "" : `<br>L2 ${percent(op.l2_bandwidth_pct)}`}</td>
-          <td class="num mono">${fmt(op.achieved_tflops, 3)}</td>
-          <td class="num mono">${fmt(op.arithmetic_intensity, 2)}</td>
-          <td class="num mono"><span class="utilization">
-            ${percent(op.ceiling_pct)}${op.ceiling_pct == null ? "" : `<span class="util-track" aria-hidden="true"><span class="util-fill" style="width:${ceiling}%"></span></span>`}
-          </span></td>
-          <td class="num mono">${percent(op.trace_local_gain_pct)}${op.projected_e2e_gain_pct == null ? "" : `<br>端到端 ${percent(op.projected_e2e_gain_pct)}`}</td>
-        </tr>
-      `;
-    }).join("") || '<tr><td colspan="12">暂无算子记录</td></tr>';
+      const bandwidth = element("td", "num mono nowrap", `${memory} ${percent(op.hbm_bandwidth_pct ?? op.ram_bandwidth_pct)}`);
+      if (op.l2_bandwidth_pct != null) bandwidth.append(element("br", ""), `L2 ${percent(op.l2_bandwidth_pct)}`);
+      const gain = element("td", "num mono", percent(op.trace_local_gain_pct));
+      if (op.projected_e2e_gain_pct != null) gain.append(element("br", ""), `端到端 ${percent(op.projected_e2e_gain_pct)}`);
+      return element("tr", "",
+        element("td", "mono", op.name),
+        element("td", "", element("span", `stamp ${tone}`, limit), element("div", "meta", op.compute_dtype)),
+        element("td", "nowrap", element("span", `stamp ${tierTone}`, tier)),
+        element("td", "num mono nowrap", `${fmt(op.total_ms, 3)} ms`),
+        element("td", "num mono", percent(op.time_share_pct)),
+        element("td", "num mono nowrap", `${fmt(op.avg_us, 2)} µs`),
+        element("td", "num mono", fmt(op.achieved_gbps, 2)),
+        bandwidth,
+        element("td", "num mono", fmt(op.achieved_tflops, 3)),
+        element("td", "num mono", fmt(op.arithmetic_intensity, 2)),
+        element("td", "num mono", op.modeled_ref_ratio == null ? "—" : `${fmt(op.modeled_ref_ratio, 3)}×`),
+        gain);
+    });
+    $("roofline-tbody").replaceChildren(...rows);
   }
 
   async function refreshHistory(newTarget) {
@@ -1491,7 +1506,12 @@
     const request = ++historyDiffRequest;
     const query = new URLSearchParams({ base: $("snapshot-base").value, target: $("snapshot-target").value });
     const body = $("history-tbody");
-    body.innerHTML = '<tr><td colspan="5">正在比较…</td></tr>';
+    const showMessage = (text) => {
+      const cell = element("td", "", text);
+      cell.colSpan = 5;
+      body.replaceChildren(element("tr", "", cell));
+    };
+    showMessage("正在比较…");
     try {
       const { deltas } = await apiGet(`/api/history/diff?${query}`);
       if (request !== historyDiffRequest) return;
@@ -1499,17 +1519,19 @@
         improved: ["改善", "ok"], regression: ["回退", "err"], unchanged: ["持平", ""],
         added: ["新增", ""], removed: ["缺失", ""], incomparable: ["条件不同", "warn"],
       };
-      const value = (n, unit) => n == null ? "—" : `${esc(Number(n.toPrecision(5)))} ${esc(unit)}`;
-      body.innerHTML = deltas.map((row) => {
+      const value = (n, unit) => Number.isFinite(n) ? `${Number(n.toPrecision(5))} ${unit}` : "—";
+      const rows = deltas.map((row) => {
         const [label, style] = status[row.status];
         const delta = row.delta_pct == null ? "—" : `${row.delta_pct > 0 ? "+" : ""}${fmt(row.delta_pct, 2)}%`;
-        return `<tr><td class="mono">${esc(row.metric)}</td>
-          <td class="num mono nowrap">${value(row.base, row.unit)}</td>
-          <td class="num mono nowrap">${value(row.target, row.unit)}</td>
-          <td class="num"><span class="stamp ${style}">${delta}</span></td><td>${label}</td></tr>`;
-      }).join("") || '<tr><td colspan="5">这两份快照没有记录指标</td></tr>';
+        return element("tr", "", element("td", "mono", row.metric),
+          element("td", "num mono nowrap", value(row.base, row.unit)),
+          element("td", "num mono nowrap", value(row.target, row.unit)),
+          element("td", "num", element("span", `stamp ${style}`, delta)), element("td", "", label));
+      });
+      if (rows.length) body.replaceChildren(...rows);
+      else showMessage("这两份快照没有记录指标");
     } catch (e) {
-      if (request === historyDiffRequest) body.innerHTML = `<tr><td colspan="5">比较失败 (${esc(e.message)})</td></tr>`;
+      if (request === historyDiffRequest) showMessage(`比较失败 (${e.message})`);
     }
   }
 
@@ -1616,12 +1638,12 @@
       const fr = data.fusionrt;
       const m = fr.metrics || {};
       $("fr-badge").textContent = `${fr.backend.toUpperCase()} · ${fmt(fr.wall_ms, 0)} ms`;
-      $("fr-metrics").innerHTML = [
-        `<span>Decode <b class="hi">${fmt(m["decode_tok/s"], 1)} tok/s</b></span>`,
-        `<span>Prefill <b>${fmt(m["prefill_tok/s"], 1)} tok/s</b></span>`,
-        `<span>Prompt <b>${m.prompt_toks ?? "-"}</b></span>`,
-        `<span>Gen <b>${m.gen_toks ?? "-"}</b></span>`,
-      ].join("");
+      $("fr-metrics").replaceChildren(
+        metricLabel("Decode", `${fmt(m["decode_tok/s"])} tok/s`, "hi"),
+        metricLabel("Prefill", `${fmt(m["prefill_tok/s"])} tok/s`),
+        metricLabel("Prompt", m.prompt_toks ?? "-"),
+        metricLabel("Gen", m.gen_toks ?? "-")
+      );
       $("fr-output").textContent = fr.output_text || "(empty)";
       $("fr-token-ids").textContent = (fr.output_ids && fr.output_ids.length)
         ? `TOKEN_IDS[${fr.output_ids.length}]: ${fr.output_ids.join(" ")}`
@@ -1631,10 +1653,10 @@
         $("llama-card").hidden = false;
         $("llama-badge").textContent = `CUDA · ${fmt(data.llama.wall_ms, 0)} ms`;
         const lm = data.llama.metrics || {};
-        $("llama-metrics").innerHTML = [
-          `<span>Decode <b class="hi">${fmt(lm["decode_tok/s"], 1)} tok/s</b></span>`,
-          `<span>Prefill <b>${fmt(lm["prefill_tok/s"], 1)} tok/s</b></span>`,
-        ].join("");
+        $("llama-metrics").replaceChildren(
+          metricLabel("Decode", `${fmt(lm["decode_tok/s"])} tok/s`, "hi"),
+          metricLabel("Prefill", `${fmt(lm["prefill_tok/s"])} tok/s`)
+        );
         $("llama-output").textContent = data.llama.output_text || "(empty)";
       } else {
         $("llama-card").hidden = true;
@@ -1642,11 +1664,11 @@
 
       if (data.parity) {
         const p = data.parity;
-        $("parity-banner").innerHTML = p.text_exact_match
-          ? `<span class="stamp ok">文本一致（${p.fusionrt_chars} 字符）</span>`
-          : `<span class="stamp warn">文本共同前缀 ${p.shared_prefix_chars} 字符（fusionrt ${p.fusionrt_chars}，llama.cpp ${p.llama_chars}）</span>`;
+        const summary = p.text_exact_match ? `文本一致（${p.fusionrt_chars} 字符）`
+          : `文本共同前缀 ${p.shared_prefix_chars} 字符（fusionrt ${p.fusionrt_chars}，llama.cpp ${p.llama_chars}）`;
+        $("parity-banner").replaceChildren(element("span", `stamp ${p.text_exact_match ? "ok" : "warn"}`, summary));
       } else {
-        $("parity-banner").innerHTML = "";
+        $("parity-banner").replaceChildren();
       }
     } catch (e) {
       setStatus("chat-status", "error", `ERROR // ${e.message}`);

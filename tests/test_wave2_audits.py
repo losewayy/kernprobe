@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import struct
@@ -8,12 +9,19 @@ from pathlib import Path
 from unittest.mock import patch
 
 from kernprobe.cli import main
-from kernprobe.engine_audit import _passkey_result, build_passkey_prompt, compare_layer_traces, run_engine_diff
-from kernprobe.roofline import attribute_ops_roofline, diff_ops_roofline, format_roofline_markdown
+from kernprobe.engine_audit import (
+    _passkey_result, build_passkey_prompt, compare_layer_traces, format_engine_diff_markdown, run_engine_diff,
+)
+from kernprobe.roofline import (
+    attribute_ops_roofline, diff_ops_roofline, extract_hardware_ceilings, format_roofline_diff_markdown,
+    format_roofline_markdown,
+)
 from kernprobe.runners import ExternalCliRunner
+from kernprobe.schema import read_json_object
 
 
 PROFILE = {
+    "backend": "cuda", "device_index": 0,
     "measured_hbm_bw_gbps": 1000, "measured_fp16_tc_tflops": 100, "measured_int8_tc_tflops": 200,
     "empirical_l2_bytes": 32 * 1024**2, "l2_read_gbps": 4000,
 }
@@ -26,7 +34,8 @@ def _op(name, kind, ms, *, calls=1, byte_count=4 * 1024**2, flops=0, **extra):
 
 def _trace(*ops):
     return {
-        "model": "tiny.gguf", "mode": "prefill", "total_ms": sum(op["total_ms"] for op in ops), "ops": list(ops),
+        "model": "tiny.gguf", "mode": "prefill", "backend": "cuda",
+        "total_ms": sum(op["total_ms"] for op in ops), "ops": list(ops),
     }
 
 
@@ -41,7 +50,7 @@ class TestWave2Audits(unittest.TestCase):
         self.assertEqual(large["bytes_per_call"], 4 * mib)
         self.assertEqual(small["memory_tier"], "l2_candidate")
         self.assertEqual(large["memory_tier"], "hbm")
-        self.assertIn("empirical_l2_bytes", small["estimate_note"])
+        self.assertEqual(result["hardware"]["l2_size_source"], "empirical")
         self.assertIn("| Bytes/call |", format_roofline_markdown(result))
         with self.assertRaisesRegex(ValueError, "Invalid calls"):
             attribute_ops_roofline(PROFILE, _trace({**repeated, "calls": 0}))
@@ -49,10 +58,11 @@ class TestWave2Audits(unittest.TestCase):
     def test_roofline_compute_ceiling_for_modern_op_kinds(self):
         cases = [
             ("LINEAR_MMQ", "project", "int8"),
+            ("FUSED_RMSNORM_LINEAR_FWHT_Q8_1_MMQ_INT8", "project", "int8"),
+            ("FUSED_RMSNORM_LINEAR_FWHT_Q8_1_MMQ_INT8_GATED", "project", "int8"),
+            ("FUSED_RMSNORM_LINEAR_GEMM_FP16", "project", "fp16"),
             ("LINEAR", "project-q8_0", "int8"),
             ("LINEAR_GEMM_FP16", "project-q8_0", "fp16"),
-            ("GQA_ATTN_BLOCK", "attn-q8_0", "fp16"),
-            ("GDN_RECURRENT_BLOCK", "recurrent-q8_0", "fp16"),
         ]
         for kind, name, dtype in cases:
             with self.subTest(kind=kind, name=name):
@@ -63,32 +73,107 @@ class TestWave2Audits(unittest.TestCase):
                 self.assertEqual(op["ceiling_pct"], 10 if dtype == "int8" else 20)
 
     def test_roofline_bandwidth_ops_and_trace_local_projection(self):
+        profile = PROFILE | {"measured_fp32_tflops": 25, "measured_dp4a_tops": 25}
         for kind, dtype in (("LINEAR_GEMV_INT8", "dp4a"), ("RMSNORM_Q8_1", "bandwidth"),
-                            ("MOE_FFN_BLOCK", "mixed"), ("KV_FWHT", "transform"), ("HADAMARD", "transform")):
+                            ("LINEAR_BATCHED_GEMV_INT8", "dp4a"), ("LINEAR_FWHT_Q8_1_GEMV_INT8", "dp4a"),
+                            ("KV_FWHT", "transform"), ("HADAMARD", "transform"),
+                            ("FUSED_RMSNORM_FWHT_Q8_1", "transform")):
             with self.subTest(kind=kind):
                 trace = _trace(_op("op", kind, 4, calls=128, byte_count=12_800_000_000,
                                    working_set_bytes=8 * 1024**2, flops=80_000_000_000))
-                op, = attribute_ops_roofline(PROFILE, trace)["ops"]
+                op, = attribute_ops_roofline(profile, trace)["ops"]
                 self.assertEqual((op["compute_dtype"], op["bottleneck"], op["memory_tier"]),
                                  (dtype, "bandwidth", "l2_candidate"))
                 self.assertAlmostEqual(op["ceiling_pct"], 80)
                 self.assertAlmostEqual(op["trace_local_gain_pct"], 0)
                 self.assertNotIn("projected_e2e_gain_pct", op)
                 trace["ops"][0]["working_set_bytes"] = 64 * 1024**2
-                hbm, = attribute_ops_roofline(PROFILE, trace)["ops"]
+                hbm, = attribute_ops_roofline(profile, trace)["ops"]
                 self.assertEqual((hbm["memory_tier"], hbm["ceiling_pct"]), ("hbm", 320))
 
         trace = _trace(_op("op", "RMSNORM_Q8_1", 4, byte_count=1_600_000_000))
-        op, = attribute_ops_roofline(PROFILE, trace | {"e2e_ms": 10})["ops"]
+        self.assertIsNone(attribute_ops_roofline(PROFILE, trace | {"e2e_ms": 10})["ops"][0]["projected_e2e_gain_pct"])
+        op, = attribute_ops_roofline(PROFILE, trace | {"e2e_ms": 10, "events_serialized": True})["ops"]
         self.assertAlmostEqual(op["trace_local_gain_pct"], 100)
         self.assertAlmostEqual(op["projected_e2e_gain_pct"], 25)
+
+    def test_roofline_prefers_explicit_compute_class_and_evaluates_legacy_compute(self):
+        profile = PROFILE | {"measured_fp32_tflops": 20, "measured_bf16_tc_tflops": 50, "measured_dp4a_tops": 40}
+        cases = [
+            ("LINEAR_MMQ", "fp32", "fp32", 2),
+            ("LINEAR_MMQ", "bf16", "bf16", 0.8),
+            ("LINEAR_MMQ", "future_engine", "unknown", None),
+            ("GQA_ATTN_BLOCK", None, "unknown", None),
+            ("GDN_RECURRENT_BLOCK", None, "unknown", None),
+            ("MOE_FFN_BLOCK", None, "mixed", None),
+            ("LINEAR_GEMV_INT8", None, "dp4a", 1),
+            ("FUSED_RMSNORM_FWHT_Q8_1", None, "transform", 2),
+        ]
+        for kind, compute_class, expected, ratio in cases:
+            with self.subTest(kind=kind, compute_class=compute_class):
+                trace = _trace(_op("op", kind, 1, flops=40e9, compute_class=compute_class))
+                result = attribute_ops_roofline(profile, trace)
+                op, = result["ops"]
+                self.assertEqual(op["compute_dtype"], expected)
+                self.assertEqual(op["bottleneck"], "compute" if ratio is not None else None)
+                self.assertEqual(op["modeled_ref_ratio"], ratio)
+                self.assertEqual(result["modeled_ref_ratio"], ratio)
+
+    def test_roofline_uses_fp32_for_mla_even_with_q8_in_the_name(self):
+        trace = _trace(_op("mla-q8_0", "MLA_ATTN_BLOCK_SPLITK", 2, byte_count=100_000, flops=40_000_000_000))
+        op, = attribute_ops_roofline(PROFILE, trace)["ops"]
+        self.assertEqual(op["compute_dtype"], "fp32")
+        self.assertIsNone(op["ceiling_pct"])
+        op, = attribute_ops_roofline(PROFILE | {"measured_fp32_tflops": 25}, trace)["ops"]
+        self.assertEqual((op["bottleneck"], op["ceiling_pct"]), ("compute", 80))
+
+    def test_roofline_keeps_streaming_reads_and_vram_copies_separate(self):
+        mib = 1024**2
+        copy = {"id": "cuda0.transfer.vram_d2d.profile.144MB", "backend": "cuda", "suite": "transfer",
+                "shape": {"bytes": 144 * mib}, "metrics": {"achieved_bandwidth_gbps": 550}}
+        read = {"id": "cuda0.cache.read.144MB", "backend": "cuda", "suite": "cache",
+                "shape": {"working_set_bytes": 144 * mib}, "metrics": {"achieved_bandwidth_gbps": 530}}
+        warm = read | {"shape": {"working_set_bytes": 128 * mib}, "metrics": {"achieved_bandwidth_gbps": 620}}
+        benchmark = {
+            "hardware": {"devices": [{"backend": "cuda", "index": 0, "l2_cache_bytes": 36 * mib}]},
+            "benchmarks": [copy, warm],
+        }
+        ceilings = extract_hardware_ceilings(benchmark)
+        self.assertEqual(ceilings["measured_vram_copy_bw_gbps"], 550)
+        self.assertIsNone(ceilings["measured_hbm_bw_gbps"])
+        benchmark["benchmarks"].append(read)
+        op, = attribute_ops_roofline(benchmark, _trace(_op("gemv", "gemv", 1, byte_count=530_000_000)))["ops"]
+        self.assertAlmostEqual(op["hbm_bandwidth_pct"], 100)
+        ceilings = extract_hardware_ceilings(PROFILE | {"measured_vram_copy_bw_gbps": 700})
+        self.assertEqual((ceilings["measured_hbm_bw_gbps"], ceilings["measured_vram_copy_bw_gbps"]), (1000, 700))
+
+    def test_roofline_skips_unnamed_working_sets(self):
+        rows = [
+            {"id": "cuda0.cache.read.256MB", "suite": "cache", "shape": [256 * 1024**2]},
+            {"id": "cuda0.transfer.vram_d2d.256MB", "suite": "transfer", "shape": {"bytes": None}},
+            {"id": "cuda0.cache.read.128MB", "suite": "cache", "shape": {"working_set_bytes": 128 * 1024**2}},
+        ]
+        report = {"benchmarks": [
+            row | {"backend": "cuda", "metrics": {"achieved_bandwidth_gbps": bandwidth}}
+            for row, bandwidth in zip(rows, (900, 800, 500))
+        ]}
+        ceilings = extract_hardware_ceilings(report)
+        self.assertEqual(ceilings["measured_hbm_bw_gbps"], 500)
+        self.assertIsNone(ceilings["measured_vram_copy_bw_gbps"])
+
+    def test_roofline_keeps_profile_l2_measurement_over_row_alias(self):
+        report = {
+            "roofline": {"backend": "cuda", "device_index": 0, "measured_l2_bw_gbps": 1200},
+            "benchmarks": [{"backend": "cuda", "metrics": {"l2_read_gbps": 2000}}],
+        }
+        self.assertEqual(extract_hardware_ceilings(report)["l2_read_gbps"], 1200)
 
     def test_roofline_checks_profile_and_benchmark_uuids(self):
         gpu0 = "00000000-0000-4000-8000-000000000001"
         gpu1 = "00000000-0000-4000-8000-000000000002"
-        trace = _trace(_op("op", "gemv", 1)) | {"device_uuid": gpu1, "backend": "cuda", "device_index": 0}
+        trace = _trace(_op("op", "gemv", 1)) | {"device_uuid": gpu1, "backend": "cuda"}
         with self.assertRaisesRegex(ValueError, "UUID mismatch"):
-            attribute_ops_roofline(PROFILE | {"device_uuid": gpu0}, trace)
+            attribute_ops_roofline(PROFILE | {"backend": "cuda", "device_uuid": gpu0}, trace)
         benchmark = {"hardware": {"devices": [
             {"index": 0, "backend": "cuda", "device_uuid": gpu0},
             {"index": 1, "backend": "cuda", "device_uuid": gpu1},
@@ -99,7 +184,197 @@ class TestWave2Audits(unittest.TestCase):
         ]}
         self.assertEqual(attribute_ops_roofline(benchmark, trace)["hardware"]["measured_hbm_bw_gbps"], 200)
         with self.assertRaisesRegex(ValueError, "UUID mismatch"):
+            attribute_ops_roofline(benchmark, trace | {"device_index": 0})
+        with self.assertRaisesRegex(ValueError, "UUID mismatch"):
             attribute_ops_roofline(benchmark, trace | {"device_uuid": "00000000-0000-4000-8000-000000000003"})
+
+    def test_serialized_inferpeak_report_uses_bound_ceilings_and_legacy_fp32_fallback(self):
+        gpu0 = "00000000-0000-4000-8000-000000000001"
+        gpu1 = "00000000-0000-4000-8000-000000000002"
+        cuda0 = {"backend": "cuda", "device_index": 0, "uuid": gpu0, "device_name": "GPU 0"}
+        cuda1 = cuda0 | {"device_index": 1, "uuid": gpu1, "device_name": "GPU 1"}
+        cpu = {"backend": "cpu", "device_index": 0, "uuid": "", "device_name": "CPU"}
+        timing = {"samples_count": 5, "median": 1, "unit": "us"}
+        gemm = {"suite": "gemm", "dtype": "fp32", "status": "pass", "timing": timing}
+
+        def row(device, rate, **extra):
+            return gemm | device | {"metrics": {"achieved_tflops": rate}} | extra
+
+        report = {
+            "schema_version": "bench_report.v1",
+            "hardware": {"devices": [{"backend": d["backend"], "index": d["device_index"], "device_uuid": d["uuid"]}
+                                     for d in (cuda0, cuda1, cpu)]},
+            "roofline": cuda0 | {"measured_hbm_bw_gbps": 600, "measured_fp32_tflops": 90},
+            "roofline_by_device": [
+                cuda0 | {"hbm_bw_gbs": 700, "l2_bw_gbs": 2500, "l2_size_bytes": 32 * 1024**2,
+                         "l2_size_heuristic": True, "fp16_tflops": 100, "fp32_tflops": 30, "int8_tops": 200},
+                cuda1 | {"hbm_bw_gbs": 800, "fp32_tflops": None},
+            ],
+            "benchmarks": [
+                row(cuda0, 150),
+                row(cuda0, 500, dtype="fp16", metrics={"achieved_tflops": 500, "compute_path": "tensor_core"}),
+                row(cuda1, 25), row(cuda1, 999, uuid=gpu0), row(cuda1, 999, status="fail"),
+                row(cuda1, 999, timing=timing | {"samples_count": 0}), row(cpu, 3),
+            ],
+        }
+        trace = _trace(_op("mla", "MLA_ATTN_BLOCK", 2, byte_count=0, flops=40e9))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "inferpeak.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            parsed = read_json_object(path)
+            ceilings = attribute_ops_roofline(parsed, trace | cuda0)["hardware"]
+            self.assertEqual(ceilings["measured_fp16_tc_tflops"], 100)
+            self.assertEqual(ceilings["measured_fp32_tflops"], 30)
+            self.assertEqual(ceilings["measured_hbm_bw_gbps"], 700)
+            self.assertTrue(ceilings["l2_size_heuristic"])
+            result = attribute_ops_roofline(parsed, trace | cuda1)
+            self.assertIsNone(result["hardware"]["measured_fp32_tflops"])
+            self.assertIsNone(result["ops"][0]["modeled_ref_ratio"])
+            del parsed["roofline_by_device"][1]["fp32_tflops"]
+            self.assertEqual(attribute_ops_roofline(parsed, trace | cuda1)["ops"][0]["modeled_ref_ratio"], 0.8)
+            host = attribute_ops_roofline(parsed, trace | cpu)["hardware"]
+            self.assertIsNone(host["measured_hbm_bw_gbps"])
+            self.assertEqual(host["measured_fp32_tflops"], 3)
+            legacy = {k: v for k, v in parsed.items() if k != "roofline_by_device"}
+            self.assertEqual(extract_hardware_ceilings(legacy, 0, "cuda", gpu0)["measured_fp32_tflops"], 90)
+            legacy["roofline"] = {"measured_fp32_tflops": 999}
+            self.assertEqual(extract_hardware_ceilings(legacy, 0, "cuda", gpu0)["measured_fp32_tflops"], 150)
+
+    def test_roofline_handles_extreme_metrics_zero_work_and_overlapping_events(self):
+        op = _op("op", "LINEAR_GEMM_FP16", 2, flops=1)
+        with self.assertRaisesRegex(ValueError, "exceeds the declared trace total"):
+            attribute_ops_roofline(PROFILE, _trace(op) | {"total_ms": 1})
+        zero = _op("zero", "rmsnorm", 1, byte_count=0)
+        overlap = attribute_ops_roofline(PROFILE, _trace(op, zero) | {"total_ms": 2})
+        self.assertEqual([item["time_share_pct"] for item in overlap["ops"]], [100, 50])
+        self.assertIsNone(overlap["ops"][1]["modeled_ref_ratio"])
+        self.assertAlmostEqual(overlap["modeled_ref_event_time_coverage_pct"], 100 * 2 / 3)
+        overlap = attribute_ops_roofline(
+            PROFILE, _trace(op, op) | {"total_ms": 2, "e2e_ms": 2, "events_serialized": True},
+        )
+        for item in overlap["ops"]:
+            self.assertIsNone(item["trace_local_gain_pct"])
+            self.assertIsNone(item["projected_e2e_gain_pct"])
+        extremes = _trace(_op("extreme", "LINEAR_GEMM_FP16", 5e-324, byte_count=1e308, flops=1e308))
+        extreme = attribute_ops_roofline(PROFILE, extremes)
+        self.assertIsNone(extreme["ops"][0]["achieved_gbps"])
+        self.assertIsNone(extreme["ops"][0]["modeled_ref_ratio"])
+        diff = diff_ops_roofline(PROFILE, extremes, _trace(op))
+        self.assertIsNone(diff["delta_pct"])
+        json.dumps([extreme, diff], allow_nan=False)
+
+    def test_roofline_legacy_device_selection_and_cli_override(self):
+        trace = _trace(_op("norm", "NORM", 1, backend="cuda"))
+        summaries = [
+            {"backend": backend, "device_index": index, "hbm_bw_gbs": bandwidth}
+            for backend, index, bandwidth in (("cuda", 1, 200), ("vulkan", 1, 300), ("cpu", 0, 20))
+        ]
+        report = {"roofline_by_device": summaries}
+        del trace["backend"]
+        self.assertEqual(attribute_ops_roofline(report, trace)["device_index"], 1)
+        with self.assertRaisesRegex(ValueError, "No benchmark calibration"):
+            attribute_ops_roofline({"roofline_by_device": summaries[1:]}, trace)
+        summaries.append({"backend": "cuda", "device_index": 0, "hbm_bw_gbs": 600})
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            attribute_ops_roofline(report, trace)
+        with self.assertRaisesRegex(ValueError, "conflicting backends"):
+            attribute_ops_roofline(report, trace | {"backend": "vulkan"})
+        with self.assertRaisesRegex(ValueError, "override conflicts"):
+            attribute_ops_roofline(report, trace, backend="cpu")
+        del trace["ops"][0]["backend"]
+        with self.assertRaisesRegex(ValueError, "no backend or UUID"):
+            attribute_ops_roofline(report, trace)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            profile, legacy, out = (base / name for name in ("report.json", "trace.json", "out.json"))
+            profile.write_text(json.dumps(report), encoding="utf-8")
+            legacy.write_text(json.dumps(trace), encoding="utf-8")
+            self.assertEqual(main([
+                "roofline", "--profile", str(profile), "--trace", str(legacy), "--backend", "vulkan",
+                "--device-index", "1", "--out", str(out),
+            ]), 0)
+            output = read_json_object(out)
+            self.assertEqual((output["backend"], output["device_index"], output["hardware"]["measured_hbm_bw_gbps"]),
+                             ("vulkan", 1, 300))
+
+    def test_roofline_legacy_calibration_and_l2_provenance(self):
+        mib = 1024**2
+        timing = {"samples_count": 5, "unit": "ns", "median": 1500}
+
+        def row(backend, id, suite, *, dtype="", shape=None, **metrics):
+            return {"backend": backend, "device_index": 0, "status": "pass", "timing": timing, "id": id,
+                    "suite": suite, "dtype": dtype, "shape": shape, "metrics": metrics}
+
+        report = {"schema_version": "bench_report.v1", "hardware": {"devices": [
+            {"backend": "vulkan", "index": 0, "l2_cache_bytes": 32 * mib, "l2_size_heuristic": True},
+        ]}, "benchmarks": [
+            row("vulkan", "vk0.cache.read.4MB", "cache", shape={"working_set_bytes": 4 * mib}, achieved_bandwidth_gbps=900),
+            row("vulkan", "vk0.cache.read.64MB", "cache", shape={"working_set_bytes": 64 * mib}, achieved_bandwidth_gbps=300),
+            row("vulkan", "vk0.launch.single_submit", "launch"),
+            row("cpu", "cpu0.launch.barrier_200x_amort", "launch"),
+            row("cpu", "cpu0.transfer.profile_ddr", "transfer", shape={"bytes": 64 * mib}, achieved_bandwidth_gbps=30),
+            row("cpu", "cpu0.transfer.memcpy.64MB", "transfer", shape={"bytes": 64 * mib}, achieved_bandwidth_gbps=22),
+            row("cuda", "cuda0.gemm.profile.fp16", "gemm", dtype="fp16", compute_path="tensor_core", achieved_tflops=42),
+            row("cuda", "cuda0.gemm.sweep.fp16", "gemm", dtype="fp16", compute_path="tensor_core", achieved_tflops=64),
+            row("cuda", "cuda0.gemm.profile.int8", "gemm", dtype="int8", compute_path="tensor_core", achieved_tflops=84),
+            row("cuda", "cuda0.gemm.sweep.int8", "gemm", dtype="int8", compute_path="tensor_core", achieved_tflops=128),
+        ]}
+        vk = extract_hardware_ceilings(report, backend="vulkan")
+        self.assertEqual((vk["measured_hbm_bw_gbps"], vk["launch_floor_us"]), (300, 1.5))
+        self.assertEqual((vk["l2_size_source"], vk["empirical_l2_bytes"], vk["heuristic_l2_bytes"]), ("empirical", 4 * mib, 32 * mib))
+        cpu = extract_hardware_ceilings(report, backend="cpu")
+        self.assertEqual((cpu["measured_hbm_bw_gbps"], cpu["launch_floor_us"]), (44, 1.5))
+        cuda = extract_hardware_ceilings(report, backend="cuda")
+        self.assertEqual((cuda["measured_fp16_tc_tflops"], cuda["measured_int8_tc_tflops"]), (42, 84))
+        report["roofline_by_device"] = [
+            {"backend": "vulkan", "device_index": 0, "hbm_bw_gbs": None, "l2_bw_gbs": None, "dp4a_tops": 11,
+             "l2_size_bytes": 32 * mib, "l2_size_source": "heuristic", "heuristic_l2_bytes": 32 * mib},
+        ]
+        vk = extract_hardware_ceilings(report, backend="vulkan")
+        self.assertEqual((vk["l2_size_source"], vk["measured_dp4a_tops"]), ("heuristic", 11))
+        self.assertIsNone(vk["measured_hbm_bw_gbps"])
+        self.assertIsNone(vk["l2_read_gbps"])
+
+    def test_roofline_withholds_mixed_traffic_and_uses_the_strongest_bound(self):
+        profile = PROFILE | {"launch_floor_us": 1.5, "measured_fp32_tflops": 20, "l2_read_gbps": None}
+        bandwidth = _op("norm", "NORM", 0.002, byte_count=1_800_000)
+        mixed = _op("experts", "MOE_FFN_BLOCK", 0.001, compute_class="mixed", execution="cuda_cpu_moe")
+        ple = _op("ple", "LINEAR", 0.001, compute_class="fp32", execution="cublas_fp32", flops=1e6)
+        measured, moe, unknown_ple = attribute_ops_roofline(profile, _trace(bandwidth, mixed, ple))["ops"]
+        self.assertEqual((measured["bottleneck"], measured["ceiling_pct"]), ("bandwidth", 90))
+        self.assertEqual(measured["launch_ref_ratio"], 0.75)
+        self.assertEqual(measured["trace_local_gain_pct"], 0)
+        for field in ("memory_tier", "hbm_bandwidth_pct", "achieved_gbps", "modeled_ref_ratio", "trace_local_gain_pct"):
+            self.assertIsNone(moe[field])
+        self.assertIsNone(unknown_ple["modeled_ref_ratio"])
+
+    def test_roofline_diff_keeps_dispatches_and_sums_logical_operator_time(self):
+        causal = _op("gqa", "GQA_ATTN_BLOCK", 1, compute_class="fp32", execution="causal")
+        online = causal | {"execution": "online", "compute_class": "fp16", "total_ms": 2}
+        trace = _trace(causal, online)
+        result = diff_ops_roofline(PROFILE, trace, trace)
+        self.assertEqual({row["base_execution"] for row in result["ops"]}, {"online", "causal"})
+        self.assertTrue(all(row["speedup"] == 1 for row in result["ops"]))
+        transition = diff_ops_roofline(PROFILE, trace, _trace(causal, online | {"execution": "mma", "total_ms": 1.5}))
+        self.assertEqual((transition["ops"][0]["base_execution"], transition["ops"][0]["target_execution"]), ("online", "mma"))
+        self.assertEqual(transition["logical_ops"], [{"name": "gqa", "base_ms": 3, "target_ms": 2.5, "delta_ms": -0.5}])
+
+    def test_markdown_cells_keep_report_names_literal(self):
+        name = "\\|\r\n<script>[a](https://example.com) **bold** `code` &lt;"
+        trace = _trace(_op(name, "gemv", 1))
+        layer = {"layer": 0, "op": name, "sample": [1], "norm_l2": 1, "mean": 1, "max_abs": 1}
+        result = compare_layer_traces({"layers": [layer]}, {"layers": [layer]})
+        reports = (
+            (format_roofline_markdown(attribute_ops_roofline(PROFILE, trace)), 1),
+            (format_roofline_diff_markdown(diff_ops_roofline(PROFILE, trace, trace)), 1),
+            (format_engine_diff_markdown(result | {"mode": "trace-diff"}), 2),
+        )
+        for markdown, index in reports:
+            row = next(line for line in markdown.splitlines() if "&#124;" in line)
+            cell = row.split("|")[index].strip()
+            self.assertNotIn("<", cell)
+            self.assertNotIn("[", cell)
+            self.assertEqual(html.unescape(cell), name.replace("\r\n", " "))
 
     def test_roofline_diff_pairs_kernel_changes_and_orders_by_impact(self):
         base = _trace(_op("proj", "LINEAR", 15), _op("norm", "rmsnorm", 2), _op("removed", "norm", 1))
@@ -213,6 +488,28 @@ class TestWave2Audits(unittest.TestCase):
             compare_layer_traces({"layers": []}, {"layers": []})
         unmeasured = {"layers": [{"layer": 0, "op": "layer_out"}]}
         self.assertFalse(compare_layer_traces(unmeasured, unmeasured)["matched"])
+
+    def test_layertrace_rejects_invalid_norms_and_overflowing_differences(self):
+        row = {"layer": 0, "op": "layer_out", "sample": [1], "norm_l2": 1, "mean": 1, "max_abs": 1}
+        cases = (
+            ({"norm_l2": 0}, {}, "zero_reference_norm", "norm_rel_diff"),
+            ({}, {"norm_l2": 0}, "zero_target_norm", "norm_rel_diff"),
+            ({}, {"norm_l2": -1}, "negative_norm", "norm_rel_diff"),
+            ({}, {"norm_l2": float("inf")}, "nonfinite_norm", "norm_rel_diff"),
+            ({}, {"norm_l2": 10**400}, "nonfinite_norm", "norm_rel_diff"),
+            ({}, {"sample": [10**400]}, "nonfinite_sample", "sample_rel_l2"),
+            ({}, {"mean": 10**400}, "nonfinite_mean", "mean_abs_diff"),
+            ({"norm_l2": 5e-324}, {"norm_l2": 1e308}, "nonfinite_norm_ratio", "norm_rel_diff"),
+            ({"sample": [1e308]}, {"sample": [-1e308]}, "nonfinite_sample_metric", "sample_rel_l2"),
+            ({"mean": 1e308}, {"mean": -1e308}, "nonfinite_mean_abs_diff", "mean_abs_diff"),
+        )
+        for a, b, reason, missing in cases:
+            with self.subTest(reason=reason):
+                result = compare_layer_traces({"layers": [row | a]}, {"layers": [row | b]})
+                self.assertFalse(result["matched"])
+                self.assertEqual(result["first_diverging_layer"]["reason"], reason)
+                self.assertIsNone(result["first_diverging_layer"][missing])
+                json.dumps(result, allow_nan=False)
 
     def test_external_runner_suppresses_windows_console(self):
         with patch("kernprobe.runners.subprocess.run", return_value=subprocess.CompletedProcess(

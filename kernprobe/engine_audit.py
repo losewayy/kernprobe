@@ -17,10 +17,11 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
+from kernprobe.markdown import literal_cell
 from kernprobe.model_files import gguf_has_chatml as _gguf_has_chatml
 from kernprobe.receipt import first_token_divergence, format_token_divergence
 from kernprobe.runners import find_native_executable
-from kernprobe.schema import read_json_object
+from kernprobe.schema import finite_number, read_json_object
 
 ENGINE_DIFF_MODES = ("vs-llama", "fused-vs-unfused", "trace-diff")
 AUDIT_KV_TYPES = ("f16", "q8_0")
@@ -36,7 +37,7 @@ def compare_layer_traces(
     trace_a: dict, trace_b: dict, rel_l2_tol: float = 1e-2, max_abs_tol: float = 1e-2
 ) -> dict:
     """Locate the first discrepancy in ordered (layer, op) records, using A as reference."""
-    if not all(math.isfinite(tol) and tol >= 0 for tol in (rel_l2_tol, max_abs_tol)):
+    if not all((value := finite_number(tol)) is not None and value >= 0 for tol in (rel_l2_tol, max_abs_tol)):
         raise ValueError("Trace tolerances must be finite and nonnegative")
     layers_a, layers_b = trace_a.get("layers"), trace_b.get("layers")
     if not isinstance(layers_a, list) or not isinstance(layers_b, list) or not layers_a or not layers_b:
@@ -62,26 +63,53 @@ def compare_layer_traces(
                 reason = "missing_sample"
             elif len(sample_a) != len(sample_b):
                 reason = "sample_length_mismatch"
-            elif not all(math.isfinite(value) for sample in (sample_a, sample_b) for value in sample):
-                reason = "nonfinite_sample"
             else:
-                row["sample_rel_l2"] = math.dist(sample_a, sample_b) / max(math.hypot(*sample_a), 1e-12)
-                row["sample_max_abs"] = max(abs(x - y) for x, y in zip(sample_a, sample_b))
+                values_a, values_b = ([finite_number(value) for value in sample] for sample in (sample_a, sample_b))
+                if None in values_a or None in values_b:
+                    reason = "nonfinite_sample"
+                else:
+                    sample_norm = math.hypot(*values_a)
+                    distance = math.dist(values_a, values_b)
+                    max_abs = max(abs(x - y) for x, y in zip(values_a, values_b))
+                    row["sample_max_abs"] = finite_number(max_abs)
+                    if not all(math.isfinite(value) for value in (sample_norm, distance, max_abs)):
+                        reason = "nonfinite_sample_metric"
+                    elif sample_norm == 0 and distance != 0:
+                        reason = "zero_reference_sample_norm"
+                    else:
+                        relative = distance / sample_norm if sample_norm else 0.0
+                        row["sample_rel_l2"] = finite_number(relative)
+                        if row["sample_rel_l2"] is None:
+                            reason = "nonfinite_sample_metric"
             norm_a, norm_b = a.get("norm_l2"), b.get("norm_l2")
             if norm_a is None or norm_b is None:
                 reason = reason or "missing_norm_l2"
-            elif math.isfinite(norm_a) and math.isfinite(norm_b):
-                row["norm_rel_diff"] = abs(norm_b - norm_a) / max(abs(norm_a), 1e-12)
-            else:
+            elif (norm_a := finite_number(norm_a)) is None or (norm_b := finite_number(norm_b)) is None:
                 reason = reason or "nonfinite_norm"
+            elif norm_a < 0 or norm_b < 0:
+                reason = reason or "negative_norm"
+            elif norm_a == 0 and norm_b != 0:
+                reason = reason or "zero_reference_norm"
+            elif norm_a != 0 and norm_b == 0:
+                reason = reason or "zero_target_norm"
+            else:
+                relative = abs(norm_b - norm_a) / norm_a if norm_a else 0.0
+                if math.isfinite(relative):
+                    row["norm_rel_diff"] = relative
+                else:
+                    reason = reason or "nonfinite_norm_ratio"
             for key, delta in (("mean", "mean_abs_diff"), ("max_abs", "max_abs_diff")):
                 x, y = a.get(key), b.get(key)
                 if x is None or y is None:
                     reason = reason or f"missing_{key}"
-                elif not (math.isfinite(x) and math.isfinite(y)):
+                elif (x := finite_number(x)) is None or (y := finite_number(y)) is None:
                     reason = reason or f"nonfinite_{key}"
                 else:
-                    row[delta] = abs(x - y)
+                    difference = abs(x - y)
+                    if math.isfinite(difference):
+                        row[delta] = difference
+                    else:
+                        reason = reason or f"nonfinite_{delta}"
             if any(
                 (row[key] or 0) > tolerance
                 for key, tolerance in (
@@ -217,7 +245,15 @@ def _run_fusionrt(command: list[str]) -> dict[str, Any]:
 def _phase_speedup(candidate: dict, baseline: dict, phase: str) -> float | None:
     rate_a = candidate["metrics"].get(f"{phase}_tok/s", 0)
     rate_b = baseline["metrics"].get(f"{phase}_tok/s", 0)
-    return rate_a / rate_b if rate_a > 0 and rate_b > 0 and math.isfinite(rate_a) and math.isfinite(rate_b) else None
+    if not all(math.isfinite(rate) and rate > 0 for rate in (rate_a, rate_b)):
+        return None
+    ratio = rate_a / rate_b
+    return ratio if math.isfinite(ratio) else None
+
+
+def _speedup_delta_pct(speedup: float | None) -> float | None:
+    delta = (speedup - 1) * 100 if speedup is not None else None
+    return delta if delta is not None and math.isfinite(delta) else None
 
 
 def run_engine_diff(
@@ -304,8 +340,8 @@ def run_engine_diff(
     decode = _phase_speedup(candidate, baseline, "decode")
     return {
         "mode": mode, "model": model_path.name, "steps": steps, **runs, **comparison,
-        "prefill_delta_pct": (prefill - 1) * 100 if prefill is not None else None,
-        "decode_delta_pct": (decode - 1) * 100 if decode is not None else None,
+        "prefill_delta_pct": _speedup_delta_pct(prefill),
+        "decode_delta_pct": _speedup_delta_pct(decode),
         "speedup_factor": decode,
     }
 
@@ -323,7 +359,7 @@ def format_engine_diff_markdown(result: dict) -> str:
             "| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |",
         ])
         for row in result["layers"]:
-            op = str(row["op"]).replace("|", "\\|").replace("\n", " ")
+            op = literal_cell(row["op"])
             lines.append(
                 f"| {row['layer']} | {op} | {fmt(row['sample_rel_l2'])} | {fmt(row['sample_max_abs'])} | "
                 f"{fmt(row['norm_rel_diff'])} | {fmt(row['mean_abs_diff'])} | {fmt(row['max_abs_diff'])} | "
@@ -445,14 +481,15 @@ def _passkey_result(response: dict, log_text: str, elapsed_ms: float, passkey: s
     decode_rate = float(row["decode_tok/s"]) if "decode_tok/s" in row else (
         generated * 1000 / decode_ms if decode_ms is not None and decode_ms > 0 else None
     )
-    if any(value is not None and (not math.isfinite(value) or value < 0) for value in (decode_ms, decode_rate)):
-        raise RuntimeError("fusionrt reported invalid decode timing")
+    prefill_rate = prefilled_tokens * 1000 / prefill_ms if prefill_ms > 0 else None
+    if any(value is not None and (not math.isfinite(value) or value < 0) for value in (decode_ms, decode_rate, prefill_rate)):
+        raise RuntimeError("fusionrt reported invalid prefill or decode timing")
     return {
         "passed": output.strip() == passkey, "output_text": output,
         "prompt_toks": prompt_tokens, "prefilled_toks": prefilled_tokens, "gen_toks": generated,
         "prefilled_tokens": prefilled_tokens, "cached_tokens": cached_tokens,
         "prefill_scope": "prefix_reuse" if cached_tokens else "cold",
-        "prefill_tok/s": prefilled_tokens * 1000 / prefill_ms if prefill_ms > 0 else None,
+        "prefill_tok/s": prefill_rate,
         "decode_ms": decode_ms, "decode_tok/s": decode_rate,
         "decode_timing_source": "engine" if engine_decode else "request_estimate",
         **{key: int(row[key]) for key in ("spec_proposed", "spec_accepted") if key in row},
@@ -645,7 +682,7 @@ def format_longctx_audit_markdown(result: dict) -> str:
         verdict = "PASS" if row["passed"] else "**FAIL**"
         detail = row.get("error")
         if detail:
-            clean_detail = " ".join(detail.split()).replace("|", "\\|")
+            clean_detail = literal_cell(detail)
             verdict += f" ({clean_detail})"
         lines.append(
             f"| {row['target_tokens']:,} | {row['actual_tokens'] if row['actual_tokens'] is not None else '—'} | "

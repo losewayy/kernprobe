@@ -14,16 +14,19 @@ from urllib.request import Request, urlopen
 from kernprobe.engine_audit import compare_layer_traces
 from kernprobe.mcp import handle_jsonrpc_message
 from kernprobe.roofline import attribute_ops_roofline
+from kernprobe.schema import utc_now_iso
+from kernprobe.timing import compute_timing_stats
 from kernprobe.webui import UiConfig, UiState, create_server
 
 
 PROFILE = {
     "schema_version": "device_profile.v1",
+    "backend": "cuda", "device_index": 0,
     "measured_hbm_bw_gbps": 1000, "measured_fp16_tc_tflops": 100,
     "measured_int8_tc_tflops": 200, "launch_floor_us": 2,
 }
 TRACE = {
-    "model": "tiny", "mode": "decode", "total_ms": 100,
+    "model": "tiny", "mode": "decode", "total_ms": 100, "backend": "cuda",
     "ops": [
         {"name": "pointwise", "kind": "elementwise", "calls": 10, "total_ms": 0.01, "bytes": 1024, "flops": 256},
         {"name": "gemm_int8", "kind": "gemm", "calls": 10, "total_ms": 20, "bytes": 2_000_000_000, "flops": 1_200_000_000_000},
@@ -33,25 +36,28 @@ TRACE = {
 
 
 class WorkbenchTests(unittest.TestCase):
-    def test_roofline_checks_the_selected_gpu_even_for_matching_artifacts(self) -> None:
+    def test_saved_trace_uses_artifact_identity_instead_of_the_ui_device(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             gpu0 = "00000000-0000-4000-8000-000000000001"
-            gpu1 = "00000000-0000-4000-8000-000000000002"
             for name, content in (("device_profile.json", PROFILE), ("fusionrt_ops_trace.json", TRACE)):
                 (directory / name).write_text(
                     json.dumps(content | {"backend": "cuda", "device_index": 0, "device_uuid": gpu0}),
                     encoding="utf-8",
                 )
             state = UiState(UiConfig(directory, device_index=1))
-            with patch("kernprobe.webui._cuda_device_identity", return_value={"device_uuid": gpu1}):
-                with self.assertRaisesRegex(ValueError, "UUID does not match the selected CUDA device"):
-                    state.roofline()
+            self.assertEqual(state.roofline()["device_uuid"], gpu0)
+            legacy = {key: value for key, value in TRACE.items() if key != "backend"}
+            (directory / "fusionrt_ops_trace.json").write_text(json.dumps(legacy), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "no backend or UUID"):
+                state.roofline()
 
     def test_chat_compare_returns_llama_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            model = directory / "test.gguf"
+            models = directory / "models"
+            models.mkdir()
+            model = models / "test.gguf"
             def string(value):
                 return struct.pack("<Q", len(value)) + value
             model.write_bytes(
@@ -65,13 +71,13 @@ class WorkbenchTests(unittest.TestCase):
             }), encoding="utf-8")
             cfg = UiConfig(directory, fusionrt_exe=Path("fusionrt.exe"), llama_completion_exe=Path("llama-completion.exe"),
                            device_index=1)
-            server, _ = create_server(cfg, port=0)
+            server, state = create_server(cfg, port=0)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             request = Request(
                 f"http://127.0.0.1:{server.server_port}/api/chat-compare",
                 data=json.dumps({"model_path": str(model), "prompt": "Hello", "ignore_eos": True}).encode(),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-Kernprobe-Token": state.request_token},
             )
             timings = (
                 "common_perf_print: prompt eval time = 10.0 ms / 8 tokens (1.25 ms per token, 800.00 tokens per second)\n"
@@ -127,7 +133,7 @@ class WorkbenchTests(unittest.TestCase):
 
     def test_roofline_memory_tiers_use_empirical_l2_boundary(self) -> None:
         cliff = 10_000_000
-        trace = {"total_ms": 10, "ops": [
+        trace = {"backend": "cuda", "total_ms": 10, "ops": [
             {"name": name, "kind": "gemv", "calls": 10, "total_ms": 5, "bytes": size * 10, "flops": 0}
             for name, size in (("fits", cliff), ("exceeds", cliff + 1))
         ]}
@@ -160,7 +166,7 @@ class WorkbenchTests(unittest.TestCase):
 
             write("device_profile.json", PROFILE)
             write("fusionrt_ops_trace.json", TRACE)
-            server, _ = create_server(UiConfig(data_dir=directory), port=0)
+            server, state = create_server(UiConfig(data_dir=directory), port=0)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
 
@@ -168,7 +174,7 @@ class WorkbenchTests(unittest.TestCase):
                 req = Request(
                     f"http://127.0.0.1:{server.server_port}/api/{path}",
                     data=json.dumps(data).encode() if data is not None else None,
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-Kernprobe-Token": state.request_token},
                 )
                 with urlopen(req, timeout=5) as response:
                     return json.load(response)
@@ -176,7 +182,15 @@ class WorkbenchTests(unittest.TestCase):
             try:
                 snapshots = []
                 for label, latency in (("before", 10), ("after", 12)):
-                    write("fusionrt_bench.json", {"benchmarks": [{"id": "gemv", "timing": {"median": latency, "unit": "us"}}]})
+                    write("fusionrt_bench.json", {
+                        "schema_version": "bench_report.v1", "generated_at": utc_now_iso(),
+                        "tool": {"name": "fusionrt", "version": "1"},
+                        "hardware": {"host": {"os": "test", "arch": "test"}, "devices": []},
+                        "methodology": {"l2_flush": {"enabled": False, "buffer_bytes": 0},
+                                        "interleaved_ab": {"enabled": False}, "timer_backend": "cuda_event"},
+                        "benchmarks": [{"id": "gemv", "name": "gemv", "suite": "gemv", "backend": "cuda",
+                                        "status": "pass", "timing": compute_timing_stats([latency] * 2, [], unit="us")}],
+                    })
                     snapshots.append(request("history/save", {"label": label})["id"])
                 self.assertEqual([item["label"] for item in request("history")["snapshots"]], ["after", "before"])
                 delta = request(f"history/diff?base={snapshots[0]}&target={snapshots[1]}")["deltas"][0]

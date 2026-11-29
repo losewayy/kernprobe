@@ -17,7 +17,7 @@ from kernprobe.device import DeviceSelectionError, device_context, device_metada
 from kernprobe.engine_audit import format_engine_diff_markdown, run_engine_diff
 from kernprobe.roofline import attribute_ops_roofline, format_roofline_markdown
 from kernprobe.runners import load_callable
-from kernprobe.schema import SCHEMA_PATH, read_json_object, utc_now_iso, validate_report
+from kernprobe.schema import SCHEMA_PATH, loads_strict_json, read_json_object, utc_now_iso, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
 from kernprobe.telemetry import collect_hardware_info
 from kernprobe.timing import BenchConfig, benchmark_interleaved_ab, benchmark_single
@@ -140,6 +140,9 @@ def list_tools() -> list[dict[str, Any]]:
                 "properties": {
                     "hw_profile": {"type": ["object", "string"], "description": "inferpeak profile or benchmark report object or JSON path"},
                     "ops_trace": {"type": ["object", "string"], "description": "fusionrt per-op trace object or JSON path"},
+                    "backend": {"enum": ["cuda", "vulkan", "cpu"], "description": "Backend of a legacy trace"},
+                    "device_index": {"type": "integer", "minimum": 0, "description": "Device ordinal of a legacy trace"},
+                    "device_uuid": {"type": "string", "description": "Device UUID of a legacy trace"},
                 },
                 "required": ["hw_profile", "ops_trace"],
             },
@@ -191,6 +194,7 @@ def _handle_tool_call(
         result = attribute_ops_roofline(
             profile if isinstance(profile, dict) else read_json_object(profile),
             trace if isinstance(trace, dict) else read_json_object(trace),
+            backend=args.get("backend"), device_index=args.get("device_index"), uuid=args.get("device_uuid"),
         )
         return format_roofline_markdown(result), result
 
@@ -426,18 +430,51 @@ def _handle_tool_call(
     raise KeyError(f"Unknown tool {name!r}")
 
 
-def handle_jsonrpc_message(raw_line: str) -> dict[str, Any] | None:
-    """Process one JSON-RPC 2.0 line and return response dict (or None for notifications)."""
+def handle_jsonrpc_message(
+    raw_line: str, *, seen_ids: set[str | int] | None = None,
+) -> dict[str, Any] | list[dict[str, Any]] | None:
+    """Process one JSON-RPC line, including a batch. Reuse seen_ids across a session."""
     try:
-        req = json.loads(raw_line)
-    except json.JSONDecodeError as exc:
+        req = loads_strict_json(raw_line)
+    except (ValueError, RecursionError) as exc:
         return _rpc_err(None, -32700, str(exc))
+    if seen_ids is None:
+        seen_ids = set()
+    if isinstance(req, list):
+        if not req:
+            return _rpc_err(None, -32600, "Invalid Request")
+        responses = [response for item in req if (response := _handle_request(item, seen_ids)) is not None]
+        return responses or None
+    return _handle_request(req, seen_ids)
 
+
+def _handle_request(req: Any, seen_ids: set[str | int]) -> dict[str, Any] | None:
+    if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+        return _rpc_err(None, -32600, "Invalid Request")
+    if "id" not in req:
+        return None
     req_id = req.get("id")
-    is_notif = "id" not in req
-    method = req.get("method", "")
+    if type(req_id) not in (str, int):
+        return _rpc_err(None, -32600, "MCP request IDs must be strings or integers")
+    if req_id in seen_ids:
+        return _rpc_err(req_id, -32600, "MCP request ID has already been used")
+    seen_ids.add(req_id)
+    method = req["method"]
+    if method == "initialized" or method.startswith("notifications/"):
+        return _rpc_err(req_id, -32600, f"{method} is a notification and must omit id")
+    params = req.get("params", {})
+    if not isinstance(params, dict):
+        return _rpc_err(req_id, -32602, "params must be an object")
+    if "_meta" in params and not isinstance(params["_meta"], dict):
+        return _rpc_err(req_id, -32602, "params._meta must be an object")
 
     if method == "initialize":
+        client = params.get("clientInfo")
+        if not (
+            isinstance(params.get("protocolVersion"), str) and isinstance(params.get("capabilities"), dict)
+            and isinstance(client, dict) and all(isinstance(client.get(field), str) for field in ("name", "version"))
+        ):
+            return _rpc_err(req_id, -32602, "initialize requires protocolVersion, capabilities and clientInfo")
         return _respond(
             req_id,
             {
@@ -446,16 +483,17 @@ def handle_jsonrpc_message(raw_line: str) -> dict[str, Any] | None:
                 "serverInfo": {"name": "kernprobe", "version": __version__},
             },
         )
-    if method in ("notifications/initialized", "initialized"):
-        return None
     if method == "ping":
         return _respond(req_id, {})
     if method == "tools/list":
+        if "cursor" in params:
+            return _rpc_err(req_id, -32602, "Invalid tools/list cursor")
         return _respond(req_id, {"tools": list_tools()})
     if method == "tools/call":
-        params = req.get("params") or {}
-        tool_name = params.get("name", "")
-        arguments = params.get("arguments") or {}
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            return _rpc_err(req_id, -32602, "params.name must be a nonempty string")
+        arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             return _rpc_err(req_id, -32602, "params.arguments must be an object")
         try:
@@ -470,7 +508,7 @@ def handle_jsonrpc_message(raw_line: str) -> dict[str, Any] | None:
                 {
                     "content": [
                         {"type": "text", "text": summary},
-                        {"type": "text", "text": json.dumps(payload, indent=2)},
+                        {"type": "text", "text": json.dumps(payload, indent=2, allow_nan=False)},
                     ]
                 },
             )
@@ -483,8 +521,6 @@ def handle_jsonrpc_message(raw_line: str) -> dict[str, Any] | None:
         except Exception as exc:
             return _rpc_err(req_id, -32602, f"{type(exc).__name__}: {exc}")
 
-    if is_notif:
-        return None
     return _rpc_err(req_id, -32601, f"method not found: {method}")
 
 
@@ -492,12 +528,13 @@ def run_mcp_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> 
     """Serve MCP over newline-delimited stdio JSON-RPC 2.0."""
     inp = stdin or sys.stdin
     out = stdout or sys.stdout
+    seen_ids: set[str | int] = set()
     for line in inp:
         stripped = line.strip()
         if not stripped:
             continue
-        resp = handle_jsonrpc_message(stripped)
+        resp = handle_jsonrpc_message(stripped, seen_ids=seen_ids)
         if resp is not None:
-            out.write(json.dumps(resp) + "\n")
+            out.write(json.dumps(resp, allow_nan=False) + "\n")
             out.flush()
     return 0
