@@ -10,7 +10,8 @@ import numpy as np
 import torch
 
 LINEAR_FORMATS = ("Q4_K", "Q4_KA", "Q5_KA", "Q6_K", "NVFP4")
-QK_MODES = ("native", "int8_qk")
+DEFAULT_QK_MODES = ("native", "int8_qk")
+QK_MODES = (*DEFAULT_QK_MODES, "int8_qk_fp8_pv")
 ACTIVATION_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
 _FLOAT_DTYPES = {torch.float32, *ACTIVATION_DTYPES.values()}
 
@@ -35,6 +36,7 @@ _PRECISION_GATES = {
     "fp16": PrecisionGate(0.002, 0.005, 0.99999, 53),
     "bf16": PrecisionGate(0.012, 0.02, 0.9999, 38),
     "int8_qk": PrecisionGate(0.025, 0.05, 0.9995, 32),
+    "int8_qk_fp8_pv": PrecisionGate(0.055, 0.10, 0.9985, 25.2),
     "packed_k": PrecisionGate(0.02, 0.035, 0.9995, 33),
     "nvfp4": PrecisionGate(0.15, 0.24, 0.988, 16),
 }
@@ -204,7 +206,7 @@ def verify_attention(
             np.exp(scores, out=scores)
             scores /= scores.sum(axis=-1, keepdims=True)
             reference[..., block, :] = scores @ v32
-    tier = "int8_qk" if qk_mode == "int8_qk" else next(
+    tier = qk_mode if qk_mode != "native" else next(
         (name for name, dtype in ACTIVATION_DTYPES.items() if q.dtype == dtype), "fp32"
     )
     contract = (q.device, q.dtype) if strict_output else None

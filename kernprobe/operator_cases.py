@@ -10,7 +10,7 @@ import torch
 
 from kernprobe.device import device_metadata
 from kernprobe.operator_verify import (
-    ACTIVATION_DTYPES, LINEAR_FORMATS, QK_MODES, validate_attention_scale, verify_attention, verify_packed_linear,
+    ACTIVATION_DTYPES, DEFAULT_QK_MODES, LINEAR_FORMATS, validate_attention_scale, verify_attention, verify_packed_linear,
 )
 
 
@@ -137,7 +137,7 @@ def attention_cases(*, head_dims=None, dtypes=None, qk_modes=None, seq_lens=None
                           None if scale is None else float(scale))
             for d, dtype, mode, length, layout in product(
                 dict.fromkeys(head_dims or (64, 128)), dict.fromkeys(dtypes or ACTIVATION_DTYPES),
-                dict.fromkeys(qk_modes or QK_MODES), dict.fromkeys(seq_lens or (73, 513, 4097)),
+                dict.fromkeys(qk_modes or DEFAULT_QK_MODES), dict.fromkeys(seq_lens or (73, 513, 4097)),
                 dict.fromkeys(layouts or ("bhld",)))]
 
 

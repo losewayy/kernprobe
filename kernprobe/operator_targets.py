@@ -113,10 +113,11 @@ class _AttentionDesc(C.Structure):
 
 _ATTENTION_DTYPES = {torch.float16: 0, torch.bfloat16: 1}
 _ATTENTION_PRECISIONS = {"native": 0, "int8_qk": 1}
+_ATTENTION_FP8_PV = 2
 _ATTENTION_STATUS = {0: "ok", 1: "invalid argument", 2: "unsupported", 3: "CUDA error"}
 
 
-def _check_attention_layout(query):
+def _check_attention_layout(query, version=1):
     query.argtypes = [C.POINTER(C.c_uint32), C.c_size_t]
     query.restype = C.c_size_t
     expected = (
@@ -124,9 +125,11 @@ def _check_attention_layout(query):
         *(getattr(t, name).offset for t in (_AttentionDesc, _Strides) for name, _ in t._fields_),
         *_ATTENTION_DTYPES.values(), *_ATTENTION_PRECISIONS.values(), *_ATTENTION_STATUS,
     )
+    if version == 2:
+        expected += (_ATTENTION_FP8_PV, 1 << _ATTENTION_FP8_PV)
     actual = (C.c_uint32 * len(expected))()
     if query(actual, len(actual)) != len(actual) or tuple(actual) != expected:
-        raise RuntimeError("Incompatible fusionrt attention v1 descriptor, enums, or platform ABI")
+        raise RuntimeError(f"Incompatible fusionrt attention v{version} descriptor, enums, or platform ABI")
 
 
 class FusionRTAttention:
@@ -139,20 +142,32 @@ class FusionRTAttention:
                     if directory.is_dir():
                         stack.enter_context(os.add_dll_directory(str(directory)))
             self._lib = C.CDLL(str(Path(library).resolve()))
+        if hasattr(self._lib, "fusionrt_ops_attention_layout_v1"):
+            names = ("fusionrt_ops_attention_layout", "fusionrt_ops_attention_workspace_bytes",
+                     "fusionrt_ops_attention_noncausal", "fusionrt_ops_attention_capabilities")
+        else:
+            names = ("bench_attention_layout", "bench_workspace", "bench_attention", "bench_attention_capabilities")
+        layout, workspace, attention, capabilities = names
         try:
-            if hasattr(self._lib, "fusionrt_ops_attention_layout_v1"):
-                _check_attention_layout(self._lib.fusionrt_ops_attention_layout_v1)
-                self._workspace = self._lib.fusionrt_ops_attention_workspace_bytes_v1
-                self._attention = self._lib.fusionrt_ops_attention_noncausal_v1
-            else:
-                _check_attention_layout(self._lib.bench_attention_layout_v1)
-                self._workspace = self._lib.bench_workspace_v1
-                self._attention = self._lib.bench_attention_v1
+            _check_attention_layout(getattr(self._lib, f"{layout}_v1"))
+            self._workspace, self._attention = self._bind(workspace, attention, 1)
         except AttributeError as exc:
             raise RuntimeError("Rebuild the fusionrt attention library with the versioned v1 layout probe") from exc
-        self._workspace.argtypes = [C.POINTER(_AttentionDesc), C.POINTER(C.c_size_t)]
-        self._attention.argtypes = [C.POINTER(_AttentionDesc), *([C.c_void_p] * 5), C.c_size_t, C.c_void_p]
-        self._workspace.restype = self._attention.restype = C.c_int
+        self._capabilities_v2 = None
+        if hasattr(self._lib, f"{layout}_v2"):
+            _check_attention_layout(getattr(self._lib, f"{layout}_v2"), version=2)
+            self._workspace_v2, self._attention_v2 = self._bind(workspace, attention, 2)
+            self._capabilities_v2 = getattr(self._lib, f"{capabilities}_v2")
+            self._capabilities_v2.argtypes = [C.c_int, C.POINTER(C.c_uint32)]
+            self._capabilities_v2.restype = C.c_int
+
+    def _bind(self, workspace_name, attention_name, version):
+        workspace = getattr(self._lib, f"{workspace_name}_v{version}")
+        attention = getattr(self._lib, f"{attention_name}_v{version}")
+        workspace.argtypes = [C.POINTER(_AttentionDesc), C.POINTER(C.c_size_t)]
+        attention.argtypes = [C.POINTER(_AttentionDesc), *([C.c_void_p] * 5), C.c_size_t, C.c_void_p]
+        workspace.restype = attention.restype = C.c_int
+        return workspace, attention
 
     @staticmethod
     def _check(status: int, stage: str) -> None:
@@ -162,9 +177,10 @@ class FusionRTAttention:
 
     def __call__(self, q, k, v, *, qk_mode, scale):
         dtype = _ATTENTION_DTYPES.get(q.dtype)
-        precision = _ATTENTION_PRECISIONS.get(qk_mode)
+        fp8_pv = qk_mode == "int8_qk_fp8_pv"
+        precision = _ATTENTION_FP8_PV if fp8_pv else _ATTENTION_PRECISIONS.get(qk_mode)
         if q.device.type != "cuda" or dtype is None or precision is None:
-            raise ValueError("FusionRT attention requires CUDA FP16/BF16 and native or int8_qk mode")
+            raise ValueError("FusionRT attention requires CUDA FP16/BF16 and a supported precision mode")
         if (q.ndim != 4 or k.ndim != 4 or k.shape != v.shape or q.shape[:2] != k.shape[:2]
                 or q.shape[-1] != k.shape[-1] or any(
                     t.device != q.device or t.dtype != q.dtype or t.stride(-1) != 1 for t in (q, k, v))):
@@ -174,14 +190,26 @@ class FusionRTAttention:
         if not all(0 < size < (1 << 32) for size in dimensions):
             raise ValueError("FusionRT attention dimensions must be positive uint32 values")
         with torch.cuda.device(q.device):
+            workspace_query, enqueue = self._workspace, self._attention
+            if fp8_pv:
+                if self._capabilities_v2 is None:
+                    raise RuntimeError("Rebuild the fusionrt attention library with the v2 layout and entry points")
+                caps = C.c_uint32()
+                self._check(self._capabilities_v2(q.device.index, C.byref(caps)), "capability query")
+                if not caps.value & (1 << _ATTENTION_FP8_PV):
+                    raise RuntimeError("FusionRT attention INT8 QK + FP8 PV is unavailable on this build and device")
+                workspace_query, enqueue = self._workspace_v2, self._attention_v2
             out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
             desc = _AttentionDesc(*dimensions, dtype, precision, 0.0 if scale is None else scale,
                                   *(_Strides(*t.stride()[:3]) for t in (q, k, v, out)))
             size = C.c_size_t()
-            self._check(self._workspace(C.byref(desc), C.byref(size)), "workspace query")
+            self._check(workspace_query(C.byref(desc), C.byref(size)), "workspace query")
             # Allocated and consumed on the same PyTorch stream; safe for the caching allocator.
             workspace = torch.empty(size.value, dtype=torch.uint8, device=q.device) if size.value else None
-            self._check(self._attention(C.byref(desc), q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
+            stream = torch.cuda.current_stream(q.device)
+            for tensor in (q, k, v):
+                tensor.record_stream(stream)
+            self._check(enqueue(C.byref(desc), q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
                                         workspace.data_ptr() if workspace is not None else None, size.value,
-                                        torch.cuda.current_stream(q.device).cuda_stream), "launch")
+                                        stream.cuda_stream), "launch")
         return out

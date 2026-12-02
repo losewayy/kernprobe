@@ -96,7 +96,8 @@ def add_operator_parser(parser: argparse.ArgumentParser) -> None:
     source.add_argument("--library", help="fusionrt shared library or fusionrt_attention_bench shim")
     source.add_argument("--target", help="Attention callable module:fn or file.py:fn")
     attention.add_argument("--head-dim", type=int, choices=(64, 128), action="append", help="Repeat to select head dimensions (default: both)")
-    attention.add_argument("--qk-mode", choices=QK_MODES, action="append", help="Repeat to select Q/K modes (default: both)")
+    attention.add_argument("--qk-mode", choices=QK_MODES, action="append",
+                           help="Repeat to select precision modes (default: native and int8_qk)")
     attention.add_argument("--seq-len", type=_positive_int, action="append", help="Repeat to select query lengths (default: 73, 513, 4097)")
     attention.add_argument("--kv-len", type=_positive_int, help="Override the key/value length (default: same as query)")
     attention.add_argument("--batch", type=_positive_int, default=1)
