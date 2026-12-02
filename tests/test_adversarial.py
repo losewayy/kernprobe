@@ -6,10 +6,10 @@ import torch
 
 from kernprobe.adversarial import (
     CanaryGuard,
-    check_cuda_graph_safety,
     generate_adversarial_suite,
     make_strided_view,
 )
+from kernprobe.selftest.graph_probe import run_graph_probe
 
 
 class TestAdversarial(unittest.TestCase):
@@ -63,16 +63,12 @@ class TestAdversarial(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_graph_safety_clean_and_unsafe(self) -> None:
-        x = torch.randn((129, 71), dtype=torch.float16, device="cuda")
-        clean_res = check_cuda_graph_safety(lambda t: t * 2.0 + 1.0, [x])
-        self.assertTrue(clean_res.safe, clean_res.error)
-
-        def _sync_fn(t: torch.Tensor) -> torch.Tensor:
-            v = float(t.sum().item())
-            return t + v
-
-        bad_res = check_cuda_graph_safety(_sync_fn, [x])
-        self.assertFalse(bad_res.safe)
+        result = run_graph_probe("pytorch", f"cuda:{torch.cuda.current_device()}")
+        self.assertTrue(result["clean"]["safe"], result["clean"]["error"])
+        self.assertFalse(result["buggy"]["safe"])
+        self.assertIn("CUDA Graph capture failed:", result["buggy"]["error"])
+        # Negative control must not poison the parent process's CUDA generator.
+        self.assertTrue(torch.isfinite(torch.randn(1, device="cuda")).item())
 
 
 if __name__ == "__main__":

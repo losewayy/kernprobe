@@ -10,18 +10,13 @@ import torch
 
 from kernprobe.adversarial import (
     CanaryGuard,
-    check_cuda_graph_safety,
     make_extreme_tensor,
     make_strided_view,
 )
 from kernprobe.auditor import AuditThresholds, audit_tensors, emit_repro_script, shrink_failing_inputs
 from kernprobe.runners import CudaDllRunner, ExternalCliRunner, compile_cuda_dll, compile_vulkan_probe
-from kernprobe.selftest.torch_faults import (
-    torch_buggy_f16_accum,
-    torch_buggy_graph_capture_sync,
-    torch_clean_f16_accum,
-    torch_clean_graph_safe,
-)
+from kernprobe.selftest.graph_probe import run_graph_probe
+from kernprobe.selftest.torch_faults import torch_buggy_f16_accum, torch_clean_f16_accum
 
 SELFTEST_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SELFTEST_DIR.parent.parent
@@ -241,45 +236,15 @@ def run_fault_injection_suite(include_triton: bool = True, include_vulkan: bool 
     )
 
     # 6. CUDA Graph-capture alloc / sync (CUDA DLL + PyTorch)
-    import ctypes
-    x_g = torch.randn((1024,), dtype=torch.float32, device=device)
-    out_g = torch.empty_like(x_g)
-
-    def _cuda_buggy_graph_fn(inp: torch.Tensor) -> torch.Tensor:
-        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        runner.call_tensor_kernel("buggy_graph_capture_alloc", [inp, out_g, inp.numel(), stream_ptr])
-        return out_g
-
-    def _cuda_clean_graph_fn(inp: torch.Tensor) -> torch.Tensor:
-        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        runner.call_tensor_kernel("clean_scale_f32_stream", [inp, out_g, inp.numel(), 2.0, stream_ptr])
-        return out_g
-
-    g_bug_res = check_cuda_graph_safety(_cuda_buggy_graph_fn, [x_g])
-    g_clean_res = check_cuda_graph_safety(_cuda_clean_graph_fn, [x_g])
-    results.append(
-        _run_case(
-            "cuda_graph_capture_alloc",
-            "graph_capture_alloc",
-            "cuda",
-            buggy_caught=(not g_bug_res.safe),
-            clean_passed=g_clean_res.safe,
-            details={"buggy_error": g_bug_res.error},
-        )
-    )
-
-    pt_g_bug = check_cuda_graph_safety(torch_buggy_graph_capture_sync, [x_g])
-    pt_g_clean = check_cuda_graph_safety(torch_clean_graph_safe, [x_g])
-    results.append(
-        _run_case(
-            "pytorch_graph_capture_sync",
-            "graph_capture_alloc",
-            "pytorch",
-            buggy_caught=(not pt_g_bug.safe),
-            clean_passed=pt_g_clean.safe,
-            details={"buggy_error": pt_g_bug.error},
-        )
-    )
+    for backend, case_id in (("cuda", "cuda_graph_capture_alloc"), ("pytorch", "pytorch_graph_capture_sync")):
+        graph = run_graph_probe(backend, device, dll_path if backend == "cuda" else None)
+        buggy, clean = graph["buggy"], graph["clean"]
+        results.append(_run_case(
+            case_id, "graph_capture_alloc", backend,
+            buggy_caught=not buggy["safe"] and (buggy["error"] or "").startswith("CUDA Graph capture failed:"),
+            clean_passed=clean["safe"],
+            details={"buggy_error": buggy["error"], "clean_error": clean["error"]},
+        ))
 
     # 7. Triton fault-injection cases (OOB write + stride omission)
     if include_triton:

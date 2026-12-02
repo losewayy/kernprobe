@@ -305,7 +305,11 @@ def check_cuda_graph_safety(
     atol: float = 1e-4,
     rtol: float = 1e-4,
 ) -> GraphSafetyResult:
-    """Verify that a GPU callable captures and replays cleanly under CUDA Graphs."""
+    """Verify that a GPU callable captures and replays cleanly under CUDA Graphs.
+
+    Run deliberately invalid captures in a disposable process: PyTorch may not
+    restore its allocator or RNG bookkeeping after CUDA invalidates a capture.
+    """
     if not torch.cuda.is_available():
         return GraphSafetyResult(
             safe=False,
@@ -353,7 +357,8 @@ def check_cuda_graph_safety(
     graph = torch.cuda.CUDAGraph()
     static_inputs = [x.detach().clone() for x in inputs]
     try:
-        with torch.cuda.graph(graph, stream=s):
+        # Restore the caller's stream even if torch.cuda.graph.__exit__ raises.
+        with torch.cuda.stream(s), torch.cuda.graph(graph, stream=s):
             captured_out = fn(*static_inputs)
             if isinstance(captured_out, tuple):
                 captured_out = captured_out[0]
