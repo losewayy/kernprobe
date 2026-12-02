@@ -358,16 +358,16 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     try:
         base_data = read_json_object(args.base)
         target_data = read_json_object(args.target)
+        res = compare_reports(
+            base_data,
+            target_data,
+            regression_threshold_pct=args.threshold,
+            alpha=args.alpha,
+            strict_contract=args.fail_on_regression,
+        )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    res = compare_reports(
-        base_data,
-        target_data,
-        regression_threshold_pct=args.threshold,
-        alpha=args.alpha,
-        strict_contract=args.fail_on_regression,
-    )
     fmt = args.format
     if fmt == "auto":
         if args.out and Path(args.out).suffix.lower() == ".json":

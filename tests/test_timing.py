@@ -19,11 +19,12 @@ from kernprobe.timing import (
 
 
 class TestTiming(unittest.TestCase):
-    def test_strict_compare_binds_primary_timer_and_l2_flush(self) -> None:
-        def report(timer, enabled, size):
+    def test_strict_compare_binds_primary_timer_cache_and_warmup_protocol(self) -> None:
+        def report(timer, enabled, size, *, ab=True, pattern="ABBA", warmup=10):
             return {
                 "tool": {"name": "kernprobe"},
-                "methodology": {"timer_backend": timer, "l2_flush": {"enabled": enabled, "buffer_bytes": size}},
+                "methodology": {"timer_backend": timer, "l2_flush": {"enabled": enabled, "buffer_bytes": size},
+                                "interleaved_ab": {"enabled": ab, "pattern": pattern, "warmup_iters": warmup}},
                 "hardware": {"devices": [
                     {"backend": "cuda", "index": 0, "device_uuid": "00000000-0000-4000-8000-000000000001"},
                 ]},
@@ -39,6 +40,10 @@ class TestTiming(unittest.TestCase):
             (report("cpu_chrono", True, 64 * 1024**2), {"timer_backend"}),
             (report("cuda_event", False, 0), {"l2_flush_enabled", "l2_flush_buffer_bytes"}),
             (report("cuda_event", True, 32 * 1024**2), {"l2_flush_buffer_bytes"}),
+            (report("cuda_event", True, 64 * 1024**2, ab=False), {"interleaved_ab", "interleaved_pattern"}),
+            (report("cuda_event", True, 64 * 1024**2, pattern="ABAB"), {"interleaved_pattern"}),
+            (report("cuda_event", True, 64 * 1024**2, warmup=0), {"warmup_iters"}),
+            (report("cuda_event", True, 64 * 1024**2, warmup=None), {"warmup_iters"}),
         ):
             result = compare_reports(base, target, strict_contract=True)
             self.assertEqual(result["summary"]["comparable_count"], 0)
@@ -46,6 +51,12 @@ class TestTiming(unittest.TestCase):
 
         old = report("cuda_graph_split", True, 64 * 1024**2)
         self.assertEqual(compare_reports(base, old, strict_contract=True)["summary"]["comparable_count"], 1)
+        for value in (float("nan"), float("inf"), -1.0):
+            with self.assertRaisesRegex(ValueError, "Regression threshold"):
+                compare_reports(base, old, regression_threshold_pct=value, strict_contract=True)
+        for value in (float("nan"), 0.0, 1.0):
+            with self.assertRaisesRegex(ValueError, "Significance alpha"):
+                compare_reports(base, old, alpha=value, strict_contract=True)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_l2_flusher_exceeds_device_l2(self) -> None:

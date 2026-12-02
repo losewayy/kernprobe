@@ -22,17 +22,15 @@ def _verify(args: argparse.Namespace) -> dict:
                              out_features=args.out_features, bias=not args.no_bias)
         target_name = args.adapter or "fusionrt_comfy.ops_bridge"
         target = load_callable(args.adapter) if args.adapter else prepare_comfy_linear
-        strict_output = args.adapter is None
     else:
         cases = attention_cases(head_dims=args.head_dim, dtypes=args.dtype, qk_modes=args.qk_mode,
                                 seq_lens=args.seq_len, kv_len=args.kv_len, batch=args.batch, heads=args.heads,
                                 layouts=args.layout, scale=args.scale)
         target_name = str(Path(args.library).resolve()) if args.library else args.target
         target = FusionRTAttention(args.library) if args.library else load_callable(args.target)
-        strict_output = args.library is not None
     with device_context(device):
         return run_operator_suite(args.operator, target, target_name=target_name, requested_device=args.device,
-                                  device=device, seed=args.seed, cases=cases, strict_output=strict_output)
+                                  device=device, seed=args.seed, cases=cases, strict_output=True)
 
 
 def _run(args: argparse.Namespace) -> int:

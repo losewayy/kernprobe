@@ -6,7 +6,7 @@ import math
 from typing import Any, Sequence
 
 from kernprobe.device import normalize_device_uuid
-from kernprobe.schema import has_valid_timing
+from kernprobe.schema import finite_number, has_valid_timing
 
 
 def _to_us(value: float, unit: str) -> float:
@@ -124,10 +124,17 @@ def _timing_contract(report: dict) -> dict:
     flush = methodology.get("l2_flush") or {}
     enabled = flush.get("enabled")
     buffer_bytes = flush.get("buffer_bytes") if enabled is True else 0
+    interleave = methodology.get("interleaved_ab") or {}
+    interleaved = interleave.get("enabled")
+    pattern = interleave.get("pattern") if interleaved is True else "none"
+    warmup = interleave.get("warmup_iters")
     return {
         "timer_backend": timer,
         "l2_flush_enabled": enabled if type(enabled) is bool else None,
         "l2_flush_buffer_bytes": buffer_bytes if type(buffer_bytes) is int and buffer_bytes >= 0 else None,
+        "interleaved_ab": interleaved if type(interleaved) is bool else None,
+        "interleaved_pattern": pattern if isinstance(pattern, str) and pattern else None,
+        "warmup_iters": warmup if type(warmup) is int and warmup >= 0 else None,
     }
 
 
@@ -140,6 +147,10 @@ def compare_reports(
     strict_contract: bool = False,
 ) -> dict[str, Any]:
     """Compare two bench_report.v1.json dicts across matching benchmark IDs."""
+    if finite_number(regression_threshold_pct) is None or regression_threshold_pct < 0:
+        raise ValueError("Regression threshold must be finite and nonnegative")
+    if finite_number(alpha) is None or not 0 < alpha < 1:
+        raise ValueError("Significance alpha must be finite and between 0 and 1")
     base_map: dict[str, dict[str, Any]] = {
         b["id"]: b for b in base_report.get("benchmarks", []) if isinstance(b, dict) and "id" in b
     }

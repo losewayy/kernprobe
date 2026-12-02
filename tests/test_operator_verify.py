@@ -187,12 +187,19 @@ class TestOperatorCLI(unittest.TestCase):
                 "def prepare(case, device, seed):\n"
                 "    if case.rows == 1:\n        raise RuntimeError('missing kernel')\n"
                 "    w = torch.ones(case.out_features, case.in_features)\n"
+                "    return PackedFixture(w, w, lambda x, w, b: linear(x.float(), w, b).to(x.dtype))\n"
+                "def wrong_dtype(case, device, seed):\n"
+                "    w = torch.ones(case.out_features, case.in_features)\n"
                 "    return PackedFixture(w, w, lambda x, w, b: linear(x.float(), w, b))\n", encoding="utf-8")
             args = ["verify-ops", "linear", "--adapter", f"{adapter}:prepare", "--format", "Q4_KA", "--dtype", "bf16",
                     "--device", "cpu", "--in-features", "256", "--out-features", "3", "--no-bias", "--json"]
             with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
                 self.assertEqual(main(args), 1)
                 self.assertEqual([c["status"] for c in json.loads(stdout.getvalue())["cases"]], ["error", "pass"])
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
+                self.assertEqual(main([*args, "--adapter", f"{adapter}:wrong_dtype", "--rows", "17"]), 1)
+                [case] = json.loads(stdout.getvalue())["cases"]
+                self.assertIn("Output dtype mismatch", case["error"]["message"])
             with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
                 self.assertEqual(main([*args, "--in-features", "255"]), 2)
                 self.assertIn("multiple of 256", json.loads(stdout.getvalue())["error"]["message"])
