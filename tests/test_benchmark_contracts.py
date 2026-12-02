@@ -44,7 +44,7 @@ def _report(cases):
         },
         "methodology": {
             "l2_flush": {"enabled": False, "buffer_bytes": 0},
-            "interleaved_ab": {"enabled": False},
+            "interleaved_ab": {"enabled": False, "warmup_iters": 0},
             "timer_backend": "cpu_chrono",
         },
         "benchmarks": cases,
@@ -150,9 +150,10 @@ class TestBenchmarkContracts(unittest.TestCase):
             (out / "test.gguf").touch()
             trace = out / "fusionrt_ops_trace.json"
             for profile_uuid, trace_uuid, applied_hbm, expected in [
-                (selected, selected, 560.0, 0),
+                (selected, selected, 548.956737, 0),
                 (wrong, None, None, 1),
-                (selected, wrong, 560.0, 1),
+                (selected, wrong, 548.956737, 1),
+                (selected, None, 548.956737, 1),
                 (selected, selected, None, 1),
                 (selected, selected, 530.0, 1),
             ]:
@@ -167,7 +168,9 @@ class TestBenchmarkContracts(unittest.TestCase):
                             (out / "device_profile.json").write_text(json.dumps({
                                 "schema_version": "device_profile.v1", "backend": "cuda",
                                 "device_index": 4, "device_name": "Previous CUDA enumeration", "device_uuid": profile_uuid,
-                                "measured_hbm_bw_gbps": 560.0,
+                                "generated_at": "2026-01-01T00:00:00Z",
+                                "measured_hbm_bw_gbps": 548.9567373969003,
+                                "pcie_h2d_gbps": 14.23573873011667,
                             }), encoding="utf-8")
                             (out / "inferpeak.json").write_text(json.dumps(_report([_case("a")])), encoding="utf-8")
                         elif command[1] == "bench":
@@ -176,13 +179,15 @@ class TestBenchmarkContracts(unittest.TestCase):
                         else:
                             self.assertEqual(kwargs["env"]["CUDA_VISIBLE_DEVICES"], f"GPU-{selected}")
                             self.assertEqual(command[command.index("--backend") + 1], "cuda")
-                            content = {"ops": [{"name": "op", "total_ms": 1.0}]}
+                            content = {"backend": "cuda", "device_index": 0,
+                                       "ops": [{"name": "op", "total_ms": 1.0}]}
                             if trace_uuid:
                                 content["device_uuid"] = trace_uuid
                             if applied_hbm is not None:
                                 content["applied_device_profile"] = {
                                     "backend": "cuda", "device_index": 4, "device_uuid": selected,
                                     "loaded_from_file": True, "measured_hbm_bw_gbps": applied_hbm,
+                                    "generated_at": "2026-01-01T00:00:00Z", "pcie_h2d_gbps": 14.2357387,
                                 }
                             trace.write_text(json.dumps(content), encoding="utf-8")
                         return subprocess.CompletedProcess(command, 0)

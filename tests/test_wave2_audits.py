@@ -44,6 +44,7 @@ class TestWave2Audits(unittest.TestCase):
         identity = {"backend": "cuda", "device_index": 0, "device_name": "GPU", "uuid": None}
         report = {
             "schema_version": "bench_report.v1", "roofline_summary_version": 1,
+            "roofline": identity | {"hbm_bw_gbs": 999, "fp32_tflops": 50, "l2_size_source": "unavailable"},
             "hardware": {"devices": [{"backend": "cuda", "index": 0, "l2_cache_bytes": 32 * 1024**2}]},
             "roofline_by_device": [identity | {
                 "hbm_bw_gbs": 500, "l2_size_source": "unavailable", "fp8_tflops": 200, "fp4_tflops": 400,
@@ -60,12 +61,15 @@ class TestWave2Audits(unittest.TestCase):
             _op("linear_fp4", "gemm", 1, flops=40e9, compute_class="nvfp4"),
         )
         result = attribute_ops_roofline(report, trace)
+        self.assertEqual(result["hardware"]["measured_hbm_bw_gbps"], 500)
         self.assertEqual(result["hardware"]["measured_fp8_tc_tflops"], 200)
         self.assertEqual(result["hardware"]["measured_fp4_tc_tflops"], 400)
         self.assertIsNone(result["hardware"]["measured_fp32_tflops"])
         self.assertIsNone(result["hardware"]["l2_size_bytes"])
         self.assertEqual(result["hardware"]["l2_size_source"], "unavailable")
         self.assertEqual({op["compute_dtype"]: op["ceiling_pct"] for op in result["ops"]}, {"fp8": 10, "fp4": 10})
+        with self.assertRaisesRegex(ValueError, "No canonical inferpeak Roofline summary"):
+            attribute_ops_roofline(report | {"roofline_by_device": []}, trace)
 
     def test_roofline_uses_per_call_bytes_and_working_set_override(self):
         mib = 1024**2

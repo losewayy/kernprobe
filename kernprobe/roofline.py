@@ -167,7 +167,12 @@ def _select_calibration(
     rows = profile.get("benchmarks", [])
     devices = hardware.get("devices", [])
     summaries = profile.get("roofline_by_device", [])
-    flat = profile.get("roofline") or {}
+    canonical = "roofline_summary_version" in profile
+    if canonical and (type(profile["roofline_summary_version"]) is not int
+                      or profile["roofline_summary_version"] != 1
+                      or profile.get("schema_version") != "bench_report.v1"):
+        raise ValueError("Unsupported inferpeak roofline_summary_version")
+    flat = {} if canonical else profile.get("roofline") or {}
     if not isinstance(flat, dict) or any(
         not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries)
         for entries in (rows, devices, summaries)
@@ -209,7 +214,7 @@ def _select_calibration(
         return grouped
 
     metadata = group([*devices, *summaries, flat])
-    by_row_device = group(rows)
+    by_row_device = {} if canonical else group(rows)
     candidates = {}
     for key in metadata.keys() | by_row_device.keys():
         known = {artifact_device_uuid(entry) for entry in metadata.get(key, [])} - {None}
@@ -237,10 +242,16 @@ def _select_calibration(
     matched = [entry for entry in summaries if matches_summary(entry)]
     if len(matched) > 1:
         raise ValueError("Duplicate Roofline summaries for the selected device")
+    if canonical and (not matched or "hbm_bw_gbs" not in matched[0] or "l2_size_source" not in matched[0]):
+        raise ValueError("No canonical inferpeak Roofline summary matches the selected device")
     if matched:
         summary = matched[0]
         source.update((field, summary[key]) for key, field in _SUMMARY_FIELDS.items() if key in summary)
         source.update((field, summary[field]) for field in _L2_FIELDS if field in summary)
+    if canonical:
+        # The producer's missing measurements stay unavailable, even if raw
+        # benchmark rows or a legacy flat summary could fill them.
+        return (*device_key, selected_uuid), {}, source, []
 
     report_v1 = profile.get("schema_version") == "bench_report.v1"
     device_uuid = artifact_device_uuid(device)
@@ -373,25 +384,12 @@ def _reduce_ceilings(source: dict, device: dict, rows: list[dict], backend: str)
     return ceilings
 
 
-def _profile_ceilings(profile: dict, source: dict, device: dict, rows: list[dict], backend: str) -> dict:
-    if "roofline_summary_version" in profile:
-        version = profile["roofline_summary_version"]
-        if type(version) is not int or version != 1:
-            raise ValueError("Unsupported inferpeak roofline_summary_version")
-        if "measured_hbm_bw_gbps" not in source or "l2_size_source" not in source:
-            raise ValueError("No canonical inferpeak Roofline summary matches the selected device")
-        # A missing measurement in a canonical summary stays unavailable. The
-        # row reducer only supports reports predating producer-owned ceilings.
-        device, rows = {}, []
-    return _reduce_ceilings(source, device, rows, backend)
-
-
 def extract_hardware_ceilings(
     hw_profile: dict, device_index: int | None = None, backend: str | None = None, uuid: str | None = None,
 ) -> dict:
     """Resolve an inferpeak profile or benchmark report for a single device."""
     (backend, _, _), device, source, rows = _select_calibration(hw_profile, device_index, backend, uuid)
-    return _profile_ceilings(hw_profile, source, device, rows, backend)
+    return _reduce_ceilings(source, device, rows, backend)
 
 
 def _ratio(numerator: float | None, denominator: float | None, *, scale: float = 1) -> float | None:
@@ -435,7 +433,7 @@ def attribute_ops_roofline(
     backend, trace_index, uuid = _trace_device(ops_trace, raw_ops, backend, device_index, uuid)
     (backend, profile_index, uuid), device, source, rows = _select_calibration(hw_profile, trace_index, backend, uuid)
     index = profile_index if trace_index is None else trace_index
-    ceilings = _profile_ceilings(hw_profile, source, device, rows, backend)
+    ceilings = _reduce_ceilings(source, device, rows, backend)
     if all(ceilings[key] is None for key in (*_CEILINGS, "l2_read_gbps")):
         raise ValueError("No measured hardware ceilings found in the inferpeak input")
     bw = ceilings["measured_hbm_bw_gbps"]

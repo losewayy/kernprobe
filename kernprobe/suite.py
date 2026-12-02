@@ -1,6 +1,7 @@
 """Shared companion-tool steps for the CLI and WebUI suites."""
 
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -9,7 +10,7 @@ import torch
 
 from kernprobe.device import artifact_device_uuid, normalize_device_uuid
 from kernprobe.model_files import is_gguf_projector
-from kernprobe.schema import has_valid_timing, read_json_object, validate_report
+from kernprobe.schema import finite_number, has_valid_timing, read_json_object, validate_report
 from kernprobe.selftest.suite import run_fault_injection_suite
 
 
@@ -119,6 +120,19 @@ def _profile_cuda_device(profile: dict, index: int | None) -> dict:
     raise ValueError("Device profile CUDA UUID is unavailable in the current process")
 
 
+def _profile_measurements_match(profile: dict, applied: dict) -> bool:
+    if profile.get("generated_at") is not None and applied.get("generated_at") != profile["generated_at"]:
+        return False
+    for key in ("measured_hbm_bw_gbps", "pcie_h2d_gbps"):
+        if profile.get(key) is None:
+            continue
+        expected, observed = finite_number(profile[key]), finite_number(applied.get(key))
+        # Older FusionRT trace writers stored nine significant digits.
+        if expected is None or observed is None or not math.isclose(expected, observed, rel_tol=5e-9, abs_tol=0.0):
+            return False
+    return True
+
+
 def cuda_launch_environment(device_index: int | None, profile_path: Path | None = None) -> dict[str, str] | None:
     profile = read_json_object(profile_path) if profile_path is not None else None
     if profile is not None and (device_index is not None or artifact_device_uuid(profile)):
@@ -154,16 +168,15 @@ def run_suite_ops_trace(exe: Path, out_dir: Path, device_index: int | None = Non
         if not isinstance(result.get("ops"), list) or not result["ops"] or not all(isinstance(op, dict) for op in result["ops"]):
             raise ValueError("fusionrt did not produce operator timings")
         # fusionrt uses ordinal 0 in the child. The UUID mask makes that the only visible GPU.
-        if result.get("device_index", 0) != 0 or artifact_device_uuid(result) not in (None, device["device_uuid"]):
+        if (type(result.get("device_index")) is not int or result["device_index"] != 0
+                or artifact_device_uuid(result) != device["device_uuid"]):
             raise ValueError("fusionrt trace has conflicting CUDA device identity")
-        if result.get("backend") not in (None, "cuda") or any(op.get("backend") not in (None, "cuda") for op in result["ops"]):
+        if result.get("backend") != "cuda" or any(op.get("backend") not in (None, "cuda") for op in result["ops"]):
             raise ValueError("fusionrt trace has conflicting CUDA backend")
         applied = result.get("applied_device_profile")
         if (not isinstance(applied, dict) or applied.get("loaded_from_file") is not True
                 or applied.get("backend") != "cuda" or artifact_device_uuid(applied) != device["device_uuid"]
-                or any(applied.get(key) != profile[key] for key in (
-                    "generated_at", "measured_hbm_bw_gbps", "pcie_h2d_gbps",
-                ) if profile.get(key) is not None)):
+                or not _profile_measurements_match(profile, applied)):
             raise ValueError("fusionrt trace does not confirm the requested CUDA device profile was applied")
         result["applied_device_profile_verified"] = True
         result.pop("uuid", None)
