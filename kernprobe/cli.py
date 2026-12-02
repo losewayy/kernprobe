@@ -35,6 +35,7 @@ from kernprobe.engine_audit import (
     run_longctx_audit,
 )
 from kernprobe.mcp import run_mcp_stdio
+from kernprobe.operator_cli import add_operator_parser
 from kernprobe.quality import evaluate_quality, format_quality_markdown
 from kernprobe.receipt import diff_receipts, format_token_divergence, make_receipt
 from kernprobe.roofline import (
@@ -628,6 +629,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--shrink-dir", default=None)
     p_aud.add_argument("--out", default=None)
     p_aud.set_defaults(func=_cmd_audit)
+
+    add_operator_parser(sub.add_parser("verify-ops", help="Differential verification of packed linear and non-causal attention"))
 
     p_cmp = sub.add_parser("compare", help="Compare two bench_report.v1.json files statistically")
     p_cmp.add_argument("base", help="Baseline bench_report.v1.json path")
