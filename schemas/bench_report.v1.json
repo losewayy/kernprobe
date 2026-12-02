@@ -44,6 +44,10 @@
         }
       }
     },
+    "roofline_summary_version": {
+      "const": 1,
+      "description": "Producer-owned per-device ceilings. Null measurements remain unavailable."
+    },
     "roofline_by_device": {
       "type": "array",
       "items": {
@@ -66,6 +70,8 @@
           "fp16_tflops": { "type": ["number", "null"], "minimum": 0 },
           "fp32_tflops": { "type": ["number", "null"], "minimum": 0 },
           "bf16_tflops": { "type": ["number", "null"], "minimum": 0 },
+          "fp8_tflops": { "type": ["number", "null"], "minimum": 0 },
+          "fp4_tflops": { "type": ["number", "null"], "minimum": 0 },
           "int8_tops": { "type": ["number", "null"], "minimum": 0 },
           "dp4a_tops": { "type": ["number", "null"], "minimum": 0 },
           "dp4a_gemv_gbs": { "type": ["number", "null"], "minimum": 0 },

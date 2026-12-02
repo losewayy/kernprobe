@@ -9,7 +9,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-LINEAR_FORMATS = ("Q4_K", "Q4_KA", "Q6_K", "NVFP4")
+LINEAR_FORMATS = ("Q4_K", "Q4_KA", "Q5_KA", "Q6_K", "NVFP4")
 QK_MODES = ("native", "int8_qk")
 ACTIVATION_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
 _FLOAT_DTYPES = {torch.float32, *ACTIVATION_DTYPES.values()}
@@ -57,10 +57,16 @@ def validate_attention_scale(scale: float | None) -> None:
         raise ValueError("Attention scale must be positive and representable in FP32")
 
 
-def _compare(target: torch.Tensor, reference: np.ndarray, tier: str, gate: PrecisionGate | None) -> dict:
+def _compare(target: torch.Tensor, reference: np.ndarray, tier: str, gate: PrecisionGate | None,
+             *, contract: torch.Tensor | None) -> dict:
     _check_float(target, "target output")
     if tuple(target.shape) != reference.shape:
         raise ValueError(f"Output shape mismatch: target={tuple(target.shape)}, reference={reference.shape}")
+    if contract is not None:
+        if target.device != contract.device:
+            raise ValueError(f"Output device mismatch: target={target.device}, expected={contract.device}")
+        if target.dtype != contract.dtype:
+            raise ValueError(f"Output dtype mismatch: target={target.dtype}, expected={contract.dtype}")
     gate = _PRECISION_GATES[tier] if gate is None else gate
     # FP64 reductions keep the measurements independent of output rounding.
     actual, expected = _cpu_fp32(target).astype(np.float64), reference.astype(np.float64)
@@ -104,6 +110,7 @@ def _compare(target: torch.Tensor, reference: np.ndarray, tier: str, gate: Preci
         "failed_checks": failed,
         "shape": list(reference.shape),
         "target_dtype": str(target.dtype).removeprefix("torch."),
+        "target_device": str(target.device),
         "metrics": {**metrics, "snr_state": snr_state},
         "nonfinite": {"target": int((~finite_actual).sum()), "reference": int((~finite_expected).sum())},
         "worst_element": {
@@ -125,11 +132,13 @@ def verify_packed_linear(
     storage_format: str,
     bias: torch.Tensor | None = None,
     gate: PrecisionGate | None = None,
+    strict_output: bool = False,
 ) -> dict:
     """Check target(x, packed_weight, bias) vs FP32 linear on independently decoded [N,K] weights.
 
     The reference uses the delivered x and bias before any internal activation quantization.
     Opaque packed_weight is passed only to the target, never to the oracle.
+    Set strict_output to require the device and dtype of x.
     """
     if storage_format not in LINEAR_FORMATS:
         raise ValueError(f"Unsupported packed linear format {storage_format!r}")
@@ -148,7 +157,7 @@ def verify_packed_linear(
         if bias is not None:
             reference += _cpu_fp32(bias)
     tier = "nvfp4" if storage_format == "NVFP4" else "packed_k"
-    return _compare(target(x, packed_weight, bias), reference, tier, gate)
+    return _compare(target(x, packed_weight, bias), reference, tier, gate, contract=x if strict_output else None)
 
 
 @torch.no_grad()
@@ -162,11 +171,13 @@ def verify_attention(
     scale: float | None = None,
     query_block_size: int = 256,
     gate: PrecisionGate | None = None,
+    strict_output: bool = False,
 ) -> dict:
     """Check target(q,k,v,qk_mode=...,scale=...) vs FP32 unmasked BHLD attention.
 
     Rows are chunked along the query axis, but each softmax covers all keys. The oracle
     never quantizes Q/K. NumPy CPU matmuls avoid CUDA TF32 and PyTorch autocast settings.
+    Set strict_output to require the device and dtype of q.
     """
     if qk_mode not in QK_MODES:
         raise ValueError(f"Unsupported Q/K mode {qk_mode!r}")
@@ -194,4 +205,5 @@ def verify_attention(
     tier = "int8_qk" if qk_mode == "int8_qk" else next(
         (name for name, dtype in ACTIVATION_DTYPES.items() if q.dtype == dtype), "fp32"
     )
-    return _compare(target(q, k, v, qk_mode=qk_mode, scale=scale), reference, tier, gate)
+    return _compare(target(q, k, v, qk_mode=qk_mode, scale=scale), reference, tier, gate,
+                    contract=q if strict_output else None)

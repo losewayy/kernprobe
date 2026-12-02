@@ -40,6 +40,33 @@ def _trace(*ops):
 
 
 class TestWave2Audits(unittest.TestCase):
+    def test_canonical_roofline_supplies_fp8_fp4_without_filling_missing_ceilings_from_rows(self):
+        identity = {"backend": "cuda", "device_index": 0, "device_name": "GPU", "uuid": None}
+        report = {
+            "schema_version": "bench_report.v1", "roofline_summary_version": 1,
+            "hardware": {"devices": [{"backend": "cuda", "index": 0, "l2_cache_bytes": 32 * 1024**2}]},
+            "roofline_by_device": [identity | {
+                "hbm_bw_gbs": 500, "l2_size_source": "unavailable", "fp8_tflops": 200, "fp4_tflops": 400,
+            }],
+            "benchmarks": [{
+                "id": "cuda0.gemm.fp32.4096", "suite": "gemm", "dtype": "fp32", "backend": "cuda",
+                "device_index": 0, "status": "pass", "metrics": {"achieved_tflops": 50},
+                "timing": {"unit": "us", "samples_count": 3, "median": 1.1, "iqr": 0.2, "p95": 1.2,
+                           "bootstrap_ci": {"low": 1.0, "high": 1.2}},
+            }],
+        }
+        trace = _trace(
+            _op("linear_fp8", "gemm", 1, flops=20e9, compute_class="fp8_tensor_core"),
+            _op("linear_fp4", "gemm", 1, flops=40e9, compute_class="nvfp4"),
+        )
+        result = attribute_ops_roofline(report, trace)
+        self.assertEqual(result["hardware"]["measured_fp8_tc_tflops"], 200)
+        self.assertEqual(result["hardware"]["measured_fp4_tc_tflops"], 400)
+        self.assertIsNone(result["hardware"]["measured_fp32_tflops"])
+        self.assertIsNone(result["hardware"]["l2_size_bytes"])
+        self.assertEqual(result["hardware"]["l2_size_source"], "unavailable")
+        self.assertEqual({op["compute_dtype"]: op["ceiling_pct"] for op in result["ops"]}, {"fp8": 10, "fp4": 10})
+
     def test_roofline_uses_per_call_bytes_and_working_set_override(self):
         mib = 1024**2
         repeated = _op("small", "gemv", 3, calls=100, byte_count=400 * mib)
@@ -183,8 +210,9 @@ class TestWave2Audits(unittest.TestCase):
             for i, bw in ((0, 100), (1, 200))
         ]}
         self.assertEqual(attribute_ops_roofline(benchmark, trace)["hardware"]["measured_hbm_bw_gbps"], 200)
-        with self.assertRaisesRegex(ValueError, "UUID mismatch"):
-            attribute_ops_roofline(benchmark, trace | {"device_index": 0})
+        remapped = attribute_ops_roofline(benchmark, trace | {"device_index": 0})
+        self.assertEqual(remapped["hardware"]["measured_hbm_bw_gbps"], 200)
+        self.assertEqual(remapped["device_index"], 0)
         with self.assertRaisesRegex(ValueError, "UUID mismatch"):
             attribute_ops_roofline(benchmark, trace | {"device_uuid": "00000000-0000-4000-8000-000000000003"})
 

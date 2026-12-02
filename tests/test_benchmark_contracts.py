@@ -149,12 +149,14 @@ class TestBenchmarkContracts(unittest.TestCase):
             ip, fr = out / "inferpeak.exe", out / "fusionrt.exe"
             (out / "test.gguf").touch()
             trace = out / "fusionrt_ops_trace.json"
-            for profile_uuid, trace_uuid, expected in [
-                (selected, None, 0),
-                (wrong, None, 1),
-                (selected, wrong, 1),
+            for profile_uuid, trace_uuid, applied_hbm, expected in [
+                (selected, selected, 560.0, 0),
+                (wrong, None, None, 1),
+                (selected, wrong, 560.0, 1),
+                (selected, selected, None, 1),
+                (selected, selected, 530.0, 1),
             ]:
-                with self.subTest(profile_uuid=profile_uuid, trace_uuid=trace_uuid):
+                with self.subTest(profile_uuid=profile_uuid, trace_uuid=trace_uuid, applied_hbm=applied_hbm):
                     calls = []
 
                     def run(command, **kwargs):
@@ -164,7 +166,8 @@ class TestBenchmarkContracts(unittest.TestCase):
                             self.assertEqual(command[command.index("--device") + 1], "1")
                             (out / "device_profile.json").write_text(json.dumps({
                                 "schema_version": "device_profile.v1", "backend": "cuda",
-                                "device_index": 1, "device_name": "Second GPU", "device_uuid": profile_uuid,
+                                "device_index": 4, "device_name": "Previous CUDA enumeration", "device_uuid": profile_uuid,
+                                "measured_hbm_bw_gbps": 560.0,
                             }), encoding="utf-8")
                             (out / "inferpeak.json").write_text(json.dumps(_report([_case("a")])), encoding="utf-8")
                         elif command[1] == "bench":
@@ -176,6 +179,11 @@ class TestBenchmarkContracts(unittest.TestCase):
                             content = {"ops": [{"name": "op", "total_ms": 1.0}]}
                             if trace_uuid:
                                 content["device_uuid"] = trace_uuid
+                            if applied_hbm is not None:
+                                content["applied_device_profile"] = {
+                                    "backend": "cuda", "device_index": 4, "device_uuid": selected,
+                                    "loaded_from_file": True, "measured_hbm_bw_gbps": applied_hbm,
+                                }
                             trace.write_text(json.dumps(content), encoding="utf-8")
                         return subprocess.CompletedProcess(command, 0)
 
@@ -195,6 +203,7 @@ class TestBenchmarkContracts(unittest.TestCase):
                     if expected == 0:
                         result = json.loads(trace.read_text(encoding="utf-8"))
                         self.assertEqual((result["device_index"], result["device_uuid"]), (1, selected))
+                        self.assertTrue(result["applied_device_profile_verified"])
 
     def test_webui_suite_job_uses_cli_gates_for_selftest_and_timing(self):
         for broken in ("selftest", "timing"):

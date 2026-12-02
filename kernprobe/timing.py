@@ -272,7 +272,7 @@ def benchmark_single(
             "warmup_iters": cfg.warmup_iters,
             "measured_iters": cfg.measured_iters,
         },
-        "timer_backend": "cuda_graph_split" if graph_split is not None else ("cuda_event" if use_cuda else "cpu_chrono"),
+        "timer_backend": "cuda_event" if use_cuda else "cpu_chrono",
     }
     return stats, methodology
 
@@ -360,7 +360,7 @@ def benchmark_interleaved_ab(
                 "warmup_iters": cfg.warmup_iters,
                 "measured_iters": cfg.measured_iters,
             },
-            "timer_backend": "cuda_graph_split" if (split_a or split_b) else ("cuda_event" if use_cuda else "cpu_chrono"),
+            "timer_backend": "cuda_event" if use_cuda else "cpu_chrono",
         },
     }
 

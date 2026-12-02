@@ -48,9 +48,11 @@ python -m kernprobe verify-ops linear --device cuda --out linear.json
 python -m kernprobe verify-ops attention --device cuda --library path/to/fusionrt_attention_bench.dll --out attention.json
 ```
 
-- **线性算子**：覆盖 `Q4_K`、`Q4_KA`、`Q6_K`、`NVFP4` 和 FP16/BF16 激活。FP32 参考使用独立解码的权重，以及算子内部量化前的激活。
+- **线性算子**：覆盖 `Q4_K`、`Q4_KA`、`Q5_KA`、`Q6_K`、`NVFP4` 和 FP16/BF16 激活。FP32 参考使用独立解码的权重，以及算子内部量化前的激活。
 - **注意力算子**：覆盖头维度 64 和 128、FP16/BF16、原生精度和 `int8_qk` 模式，默认序列长度为 73、513、4097。FP32 参考不量化 Q/K，也不屏蔽任何键。可用 `--kv-len` 测试交叉注意力，用 `--layout blhd` 测试非连续输入。
 - **报告**：`--out` 写入 JSON 文件，`--json` 将 JSON 写入标准输出，并将摘要写入标准错误。报告包含 `rel_l2`、`max_abs`、`cosine`、`snr_db`、精度阈值和误差最大元素的坐标。退出码 `0` 表示全部通过，`1` 表示用例失败或报错，`2` 表示命令或配置有误。
+
+内置原生目标的输出设备和数据类型必须与输入一致。完成数值比较的用例会报告实际输出设备和数据类型。
 
 ## WebUI 与安全说明
 

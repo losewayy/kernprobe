@@ -57,16 +57,16 @@ def _randn(generator: torch.Generator, *shape: int) -> torch.Tensor:
     return torch.randn(shape, generator=generator, dtype=torch.float32, device="cpu")
 
 
-def _run_linear(case: LinearCase, prepare: Callable, device: torch.device, seed: int) -> dict:
+def _run_linear(case: LinearCase, prepare: Callable, device: torch.device, seed: int, strict_output: bool) -> dict:
     fixture = prepare(case, device, seed)
     generator = torch.Generator(device="cpu").manual_seed(seed)
     x = _randn(generator, case.rows, case.in_features).to(device=device, dtype=ACTIVATION_DTYPES[case.dtype])
     bias = (_randn(generator, case.out_features) * 0.1).to(device) if case.bias else None
     return verify_packed_linear(fixture.target, x, fixture.weight, fixture.reference_weight,
-                                storage_format=case.storage_format, bias=bias)
+                                storage_format=case.storage_format, bias=bias, strict_output=strict_output)
 
 
-def _run_attention(case: AttentionCase, target: Callable, device: torch.device, seed: int) -> dict:
+def _run_attention(case: AttentionCase, target: Callable, device: torch.device, seed: int, strict_output: bool) -> dict:
     generator = torch.Generator(device="cpu").manual_seed(seed)
 
     def make(length: int) -> torch.Tensor:
@@ -77,7 +77,7 @@ def _run_attention(case: AttentionCase, target: Callable, device: torch.device, 
             device=device, dtype=ACTIVATION_DTYPES[case.dtype])
 
     return verify_attention(target, make(case.query_len), make(case.kv_len), make(case.kv_len),
-                            qk_mode=case.qk_mode, scale=case.scale)
+                            qk_mode=case.qk_mode, scale=case.scale, strict_output=strict_output)
 
 
 def run_operator_suite(
@@ -89,6 +89,7 @@ def run_operator_suite(
     device: torch.device,
     seed: int,
     cases: list[LinearCase] | list[AttentionCase],
+    strict_output: bool = False,
 ) -> dict:
     if not cases:
         raise ValueError("Verification requires at least one case")
@@ -99,7 +100,7 @@ def run_operator_suite(
     for case in cases:
         row = {"id": case.id, "parameters": asdict(case)}
         try:
-            result = runner(case, target, device, seed)
+            result = runner(case, target, device, seed, strict_output)
         except Exception as exc:
             row.update(status="error", error={"type": type(exc).__name__, "message": str(exc)})
         else:

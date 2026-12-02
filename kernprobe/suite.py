@@ -99,23 +99,31 @@ def _cuda_environment(device: dict) -> dict[str, str]:
 
 
 def _check_profile_device(profile: dict, device: dict) -> None:
-    if profile.get("schema_version") != "device_profile.v1" or (
-        artifact_device_uuid(profile) != device["device_uuid"]
-        or any(profile.get(key) != device[key] for key in ("backend", "device_index", "device_name"))
-    ):
+    if (profile.get("schema_version") != "device_profile.v1" or profile.get("backend") != "cuda"
+            or artifact_device_uuid(profile) != device["device_uuid"]):
         raise ValueError(f"Device profile identity does not match CUDA device {device['device_index']}")
+
+
+def _profile_cuda_device(profile: dict, index: int | None) -> dict:
+    if index is not None:
+        device = _cuda_device_identity(index)
+        _check_profile_device(profile, device)
+        return device
+    uuid = artifact_device_uuid(profile)
+    for index in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(index)
+        if uuid and normalize_device_uuid(getattr(props, "uuid", None)) == uuid:
+            device = _cuda_device_identity(index)
+            _check_profile_device(profile, device)
+            return device
+    raise ValueError("Device profile CUDA UUID is unavailable in the current process")
 
 
 def cuda_launch_environment(device_index: int | None, profile_path: Path | None = None) -> dict[str, str] | None:
     profile = read_json_object(profile_path) if profile_path is not None else None
-    if device_index is None:
-        if not profile or not artifact_device_uuid(profile):
-            return None
-        device_index = profile.get("device_index")
-    device = _cuda_device_identity(device_index)
-    if profile is not None:
-        _check_profile_device(profile, device)
-    return _cuda_environment(device)
+    if profile is not None and (device_index is not None or artifact_device_uuid(profile)):
+        return _cuda_environment(_profile_cuda_device(profile, device_index))
+    return _cuda_environment(_cuda_device_identity(device_index)) if device_index is not None else None
 
 
 def run_suite_ops_trace(exe: Path, out_dir: Path, device_index: int | None = None) -> Path | None:
@@ -126,8 +134,7 @@ def run_suite_ops_trace(exe: Path, out_dir: Path, device_index: int | None = Non
 
     profile_path = out_dir / "device_profile.json"
     profile = read_json_object(profile_path)
-    device = _cuda_device_identity(profile.get("device_index") if device_index is None else device_index)
-    _check_profile_device(profile, device)
+    device = _profile_cuda_device(profile, device_index)
     trace = out_dir / "fusionrt_ops_trace.json"
     try:
         proc = subprocess.run(
@@ -151,6 +158,14 @@ def run_suite_ops_trace(exe: Path, out_dir: Path, device_index: int | None = Non
             raise ValueError("fusionrt trace has conflicting CUDA device identity")
         if result.get("backend") not in (None, "cuda") or any(op.get("backend") not in (None, "cuda") for op in result["ops"]):
             raise ValueError("fusionrt trace has conflicting CUDA backend")
+        applied = result.get("applied_device_profile")
+        if (not isinstance(applied, dict) or applied.get("loaded_from_file") is not True
+                or applied.get("backend") != "cuda" or artifact_device_uuid(applied) != device["device_uuid"]
+                or any(applied.get(key) != profile[key] for key in (
+                    "generated_at", "measured_hbm_bw_gbps", "pcie_h2d_gbps",
+                ) if profile.get(key) is not None)):
+            raise ValueError("fusionrt trace does not confirm the requested CUDA device profile was applied")
+        result["applied_device_profile_verified"] = True
         result.pop("uuid", None)
         trace.write_text(
             json.dumps(result | device, indent=2, allow_nan=False) + "\n",

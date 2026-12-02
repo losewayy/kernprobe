@@ -16,7 +16,8 @@ _MIB = 1024**2
 
 _CEILINGS = (
     "measured_hbm_bw_gbps", "measured_fp32_tflops", "measured_fp16_tc_tflops", "measured_int8_tc_tflops",
-    "measured_bf16_tc_tflops", "measured_dp4a_tops", "launch_floor_us",
+    "measured_bf16_tc_tflops", "measured_fp8_tc_tflops", "measured_fp4_tc_tflops",
+    "measured_dp4a_tops", "launch_floor_us",
 )
 _SUMMARY_FIELDS = {
     "hbm_bw_gbs": "measured_hbm_bw_gbps",
@@ -24,6 +25,8 @@ _SUMMARY_FIELDS = {
     "fp16_tflops": "measured_fp16_tc_tflops",
     "fp32_tflops": "measured_fp32_tflops",
     "bf16_tflops": "measured_bf16_tc_tflops",
+    "fp8_tflops": "measured_fp8_tc_tflops",
+    "fp4_tflops": "measured_fp4_tc_tflops",
     "int8_tops": "measured_int8_tc_tflops",
     "dp4a_tops": "measured_dp4a_tops",
     "vram_copy_bw_gbs": "measured_vram_copy_bw_gbps",
@@ -36,17 +39,21 @@ _L2_FIELDS = (
 _COMPUTE_CEILING = {
     "fp32": "measured_fp32_tflops", "fp16": "measured_fp16_tc_tflops",
     "bf16": "measured_bf16_tc_tflops", "int8": "measured_int8_tc_tflops", "dp4a": "measured_dp4a_tops",
+    "fp8": "measured_fp8_tc_tflops", "fp4": "measured_fp4_tc_tflops",
     "transform": "measured_fp32_tflops",
 }
 _COMPUTE_ALIASES = {
     "fp32_simt": "fp32", "simt_fp32": "fp32", "fp16_tc": "fp16", "fp16_tensor_core": "fp16",
     "bf16_tc": "bf16", "bf16_tensor_core": "bf16",
+    "fp8_tc": "fp8", "fp8_tensor_core": "fp8", "fp4_tc": "fp4", "fp4_tensor_core": "fp4", "nvfp4": "fp4",
     "int8_tc": "int8", "int8_tensor_core": "int8", "int8_dp4a": "dp4a", "memory": "bandwidth",
 }
 _TIME_TO_US = {"ns": 0.001, "us": 1, "ms": 1000, "s": 1_000_000}
 _INT8 = re.compile(r"\b(?:int8|i8|s8|mmq|q8 ?[01])\b", re.IGNORECASE | re.ASCII)
 _FP16 = re.compile(r"\b(?:fp16|f16)\b", re.IGNORECASE | re.ASCII)
 _BF16 = re.compile(r"\bbf16\b", re.IGNORECASE | re.ASCII)
+_FP8 = re.compile(r"\b(?:fp8|e4m3|e5m2)\b", re.IGNORECASE | re.ASCII)
+_FP4 = re.compile(r"\b(?:fp4|nvfp4|e2m1)\b", re.IGNORECASE | re.ASCII)
 
 
 def _compute_dtype(op: dict) -> str:
@@ -78,6 +85,10 @@ def _compute_dtype(op: dict) -> str:
             precision = str(field or "").replace("_", " ").replace("-", " ")
             if _INT8.search(precision):
                 return "int8"
+            if _FP4.search(precision):
+                return "fp4"
+            if _FP8.search(precision):
+                return "fp8"
             if _BF16.search(precision):
                 return "bf16"
             if _FP16.search(precision):
@@ -174,10 +185,10 @@ def _select_calibration(
         profile_uuid = artifact_device_uuid(profile)
         if backend is not None and profile_backend != backend:
             raise ValueError("Backend mismatch between profile and operator trace")
-        if index is not None and profile_index != index:
-            raise ValueError("Device index mismatch between profile and operator trace")
         if requested_uuid and profile_uuid != requested_uuid:
             raise ValueError("Device UUID mismatch between profile and operator trace")
+        if index is not None and profile_index != index and not (profile_backend == "cuda" and requested_uuid):
+            raise ValueError("Device index mismatch between profile and operator trace")
         calibration = profile.get("calibration") or {}
         if not isinstance(calibration, dict):
             raise ValueError("Device profile calibration must be an object")
@@ -191,7 +202,9 @@ def _select_calibration(
         grouped = defaultdict(list)
         for entry in records:
             key = _row_device(entry)
-            if key is not None and backend in (None, key[0]) and index in (None, key[1]):
+            if key is not None and backend in (None, key[0]) and (
+                index in (None, key[1]) or (key[0] == "cuda" and requested_uuid)
+            ):
                 grouped[key].append(entry)
         return grouped
 
@@ -325,7 +338,7 @@ def _reduce_ceilings(source: dict, device: dict, rows: list[dict], backend: str)
                 record("measured_hbm_bw_gbps", bandwidth)
         dtype = (row.get("dtype") or "").removesuffix("_tc")
         throughput = _positive(metrics.get("achieved_tflops"))
-        if suite in ("gemm", "llm") and dtype in {"fp16", "bf16", "int8"} and metrics.get("compute_path") == "tensor_core":
+        if suite in ("gemm", "llm") and dtype in {"fp16", "bf16", "fp8", "fp4", "int8"} and metrics.get("compute_path") == "tensor_core":
             key = f"measured_{dtype}_tc_tflops"
             record(key, throughput)
             if backend == "cuda" and dtype in ("fp16", "int8") and bench_id.endswith(f".gemm.profile.{dtype}") and throughput:
@@ -360,12 +373,25 @@ def _reduce_ceilings(source: dict, device: dict, rows: list[dict], backend: str)
     return ceilings
 
 
+def _profile_ceilings(profile: dict, source: dict, device: dict, rows: list[dict], backend: str) -> dict:
+    if "roofline_summary_version" in profile:
+        version = profile["roofline_summary_version"]
+        if type(version) is not int or version != 1:
+            raise ValueError("Unsupported inferpeak roofline_summary_version")
+        if "measured_hbm_bw_gbps" not in source or "l2_size_source" not in source:
+            raise ValueError("No canonical inferpeak Roofline summary matches the selected device")
+        # A missing measurement in a canonical summary stays unavailable. The
+        # row reducer only supports reports predating producer-owned ceilings.
+        device, rows = {}, []
+    return _reduce_ceilings(source, device, rows, backend)
+
+
 def extract_hardware_ceilings(
     hw_profile: dict, device_index: int | None = None, backend: str | None = None, uuid: str | None = None,
 ) -> dict:
     """Resolve an inferpeak profile or benchmark report for a single device."""
     (backend, _, _), device, source, rows = _select_calibration(hw_profile, device_index, backend, uuid)
-    return _reduce_ceilings(source, device, rows, backend)
+    return _profile_ceilings(hw_profile, source, device, rows, backend)
 
 
 def _ratio(numerator: float | None, denominator: float | None, *, scale: float = 1) -> float | None:
@@ -406,9 +432,10 @@ def attribute_ops_roofline(
             raise ValueError("Operator trace rows require a name and kind")
         if any(op.get(key) is not None and not isinstance(op[key], str) for key in ("execution", "compute_class")):
             raise ValueError("Operator trace execution and compute_class must be strings")
-    backend, index, uuid = _trace_device(ops_trace, raw_ops, backend, device_index, uuid)
-    (backend, index, uuid), device, source, rows = _select_calibration(hw_profile, index, backend, uuid)
-    ceilings = _reduce_ceilings(source, device, rows, backend)
+    backend, trace_index, uuid = _trace_device(ops_trace, raw_ops, backend, device_index, uuid)
+    (backend, profile_index, uuid), device, source, rows = _select_calibration(hw_profile, trace_index, backend, uuid)
+    index = profile_index if trace_index is None else trace_index
+    ceilings = _profile_ceilings(hw_profile, source, device, rows, backend)
     if all(ceilings[key] is None for key in (*_CEILINGS, "l2_read_gbps")):
         raise ValueError("No measured hardware ceilings found in the inferpeak input")
     bw = ceilings["measured_hbm_bw_gbps"]

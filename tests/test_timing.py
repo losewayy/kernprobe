@@ -5,6 +5,7 @@ import unittest
 
 import torch
 
+from kernprobe.compare import compare_reports
 from kernprobe.schema import utc_now_iso, validate_report
 from kernprobe.telemetry import collect_hardware_info, get_device_l2_bytes
 from kernprobe.timing import (
@@ -12,11 +13,40 @@ from kernprobe.timing import (
     L2CacheFlusher,
     benchmark_interleaved_ab,
     benchmark_single,
+    compute_timing_stats,
     parse_vulkan_timestamp_output,
 )
 
 
 class TestTiming(unittest.TestCase):
+    def test_strict_compare_binds_primary_timer_and_l2_flush(self) -> None:
+        def report(timer, enabled, size):
+            return {
+                "tool": {"name": "kernprobe"},
+                "methodology": {"timer_backend": timer, "l2_flush": {"enabled": enabled, "buffer_bytes": size}},
+                "hardware": {"devices": [
+                    {"backend": "cuda", "index": 0, "device_uuid": "00000000-0000-4000-8000-000000000001"},
+                ]},
+                "benchmarks": [{
+                    "id": "linear", "name": "linear", "backend": "pytorch", "device_index": 0,
+                    "shape": [32, 64], "dtype": "fp16", "status": "pass",
+                    "timing": compute_timing_stats([1.0, 1.1, 1.2]),
+                }],
+            }
+
+        base = report("cuda_event", True, 64 * 1024**2)
+        for target, fields in (
+            (report("cpu_chrono", True, 64 * 1024**2), {"timer_backend"}),
+            (report("cuda_event", False, 0), {"l2_flush_enabled", "l2_flush_buffer_bytes"}),
+            (report("cuda_event", True, 32 * 1024**2), {"l2_flush_buffer_bytes"}),
+        ):
+            result = compare_reports(base, target, strict_contract=True)
+            self.assertEqual(result["summary"]["comparable_count"], 0)
+            self.assertEqual(set(result["comparisons"][0]["contract_mismatches"]), fields)
+
+        old = report("cuda_graph_split", True, 64 * 1024**2)
+        self.assertEqual(compare_reports(base, old, strict_contract=True)["summary"]["comparable_count"], 1)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_l2_flusher_exceeds_device_l2(self) -> None:
         l2 = get_device_l2_bytes(0)

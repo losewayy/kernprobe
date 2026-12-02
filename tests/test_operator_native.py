@@ -27,8 +27,9 @@ class TestNativeOperators(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("KERNPROBE_TEST_COMFY_LINEAR") == "1", "set KERNPROBE_TEST_COMFY_LINEAR=1")
     def test_comfy_packed_linear_matrix(self):
         report = self.verify("linear")
-        self.assertEqual(report["summary"], {"pass": 16, "fail": 0, "error": 0, "total": 16, "passed": True})
-        self.assertEqual({c["parameters"]["storage_format"] for c in report["cases"]}, {"Q4_K", "Q4_KA", "Q6_K", "NVFP4"})
+        self.assertEqual(report["summary"], {"pass": 20, "fail": 0, "error": 0, "total": 20, "passed": True})
+        self.assertEqual({c["parameters"]["storage_format"] for c in report["cases"]},
+                         {"Q4_K", "Q4_KA", "Q5_KA", "Q6_K", "NVFP4"})
         self.assertEqual({c["precision_tier"] for c in report["cases"]}, {"packed_k", "nvfp4"})
 
     @unittest.skipUnless(os.environ.get("KERNPROBE_TEST_ATTENTION_LIBRARY"), "set KERNPROBE_TEST_ATTENTION_LIBRARY")

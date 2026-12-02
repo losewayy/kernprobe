@@ -114,6 +114,23 @@ def _workload_contract(report: dict, entry: dict) -> dict:
     }
 
 
+def _timing_contract(report: dict) -> dict:
+    methodology = report.get("methodology") or {}
+    timer = methodology.get("timer_backend")
+    if timer == "cuda_graph_split" and report.get("tool", {}).get("name") == "kernprobe":
+        # Older kernprobe versions reported the optional secondary measurement
+        # here, even though primary samples were timed by ordinary CUDA events.
+        timer = "cuda_event"
+    flush = methodology.get("l2_flush") or {}
+    enabled = flush.get("enabled")
+    buffer_bytes = flush.get("buffer_bytes") if enabled is True else 0
+    return {
+        "timer_backend": timer,
+        "l2_flush_enabled": enabled if type(enabled) is bool else None,
+        "l2_flush_buffer_bytes": buffer_bytes if type(buffer_bytes) is int and buffer_bytes >= 0 else None,
+    }
+
+
 def compare_reports(
     base_report: dict[str, Any],
     target_report: dict[str, Any],
@@ -161,6 +178,9 @@ def compare_reports(
         if b_entry.get("status") not in ("skip", "skipped"):
             base_contract = _workload_contract(base_report, b_entry)
             target_contract = _workload_contract(target_report, t_entry)
+            if has_valid_timing(b_entry) and has_valid_timing(t_entry):
+                base_contract.update(_timing_contract(base_report))
+                target_contract.update(_timing_contract(target_report))
             mismatches = {}
             for field, base_value in base_contract.items():
                 target_value = target_contract[field]

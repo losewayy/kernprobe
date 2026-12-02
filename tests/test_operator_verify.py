@@ -30,6 +30,16 @@ def _attention(q, k, v, *, qk_mode, scale):
 
 
 class TestPackedLinear(unittest.TestCase):
+    def test_strict_native_output_rejects_wrong_dtype_or_device(self):
+        x = torch.ones(1, 2, dtype=torch.float16)
+        weight = torch.eye(2)
+        result = verify_packed_linear(lambda *args: x, x, None, weight, storage_format="Q4_K", strict_output=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["target_device"], "cpu")
+        for wrong, check in ((x.float(), "dtype"), (torch.empty_like(x, device="meta"), "device")):
+            with self.subTest(check=check), self.assertRaisesRegex(ValueError, f"Output {check} mismatch"):
+                verify_packed_linear(lambda *args: wrong, x, None, weight, storage_format="Q4_K", strict_output=True)
+
     def test_reference_honors_bias_leading_dimensions_and_packed_argument(self):
         x = torch.arange(12, dtype=torch.bfloat16).reshape(2, 2, 3)
         dense = torch.tensor([[2.0, -1.0, 0.0], [-2.0, 0.0, 1.0]])
@@ -41,7 +51,7 @@ class TestPackedLinear(unittest.TestCase):
             self.assertIs(b, bias)
             return F.linear(a.float(), dense, b)
 
-        for fmt in ("Q4_K", "Q4_KA", "Q6_K", "NVFP4"):
+        for fmt in ("Q4_K", "Q4_KA", "Q5_KA", "Q6_K", "NVFP4"):
             with self.subTest(fmt=fmt):
                 result = verify_packed_linear(target, x, packed, dense, storage_format=fmt, bias=bias)
                 self.assertTrue(result["passed"])
@@ -90,6 +100,11 @@ class TestPackedLinear(unittest.TestCase):
 
 
 class TestAttention(unittest.TestCase):
+    def test_strict_attention_output_rejects_wrong_dtype(self):
+        q = torch.ones(1, 1, 2, 4, dtype=torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "Output dtype mismatch"):
+            verify_attention(lambda *args, **kwargs: q.float(), q, q, q, strict_output=True)
+
     def test_tail_participates_in_every_query_for_rectangular_strided_inputs(self):
         for length in (73, 513, 4097):
             for dim, dtype in ((64, torch.float16), (128, torch.bfloat16)):
@@ -128,7 +143,10 @@ class TestAttention(unittest.TestCase):
 
 class TestOperatorCLI(unittest.TestCase):
     def test_default_matrix(self):
-        self.assertEqual(len(linear_cases()), 16)
+        linears = linear_cases()
+        self.assertEqual(len(linears), 20)
+        self.assertEqual({(case.dtype, case.rows, case.bias) for case in linears if case.storage_format == "Q5_KA"},
+                         {("fp16", 1, True), ("fp16", 17, True), ("bf16", 1, True), ("bf16", 17, True)})
         cases = attention_cases()
         self.assertEqual(len(cases), 24)
         self.assertEqual({c.query_len for c in cases}, {73, 513, 4097})
