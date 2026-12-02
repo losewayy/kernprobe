@@ -58,15 +58,16 @@ def validate_attention_scale(scale: float | None) -> None:
 
 
 def _compare(target: torch.Tensor, reference: np.ndarray, tier: str, gate: PrecisionGate | None,
-             *, contract: torch.Tensor | None) -> dict:
+             *, contract: tuple[torch.device, torch.dtype] | None) -> dict:
     _check_float(target, "target output")
     if tuple(target.shape) != reference.shape:
         raise ValueError(f"Output shape mismatch: target={tuple(target.shape)}, reference={reference.shape}")
     if contract is not None:
-        if target.device != contract.device:
-            raise ValueError(f"Output device mismatch: target={target.device}, expected={contract.device}")
-        if target.dtype != contract.dtype:
-            raise ValueError(f"Output dtype mismatch: target={target.dtype}, expected={contract.dtype}")
+        device, dtype = contract
+        if target.device != device:
+            raise ValueError(f"Output device mismatch: target={target.device}, expected={device}")
+        if target.dtype != dtype:
+            raise ValueError(f"Output dtype mismatch: target={target.dtype}, expected={dtype}")
     gate = _PRECISION_GATES[tier] if gate is None else gate
     # FP64 reductions keep the measurements independent of output rounding.
     actual, expected = _cpu_fp32(target).astype(np.float64), reference.astype(np.float64)
@@ -157,7 +158,8 @@ def verify_packed_linear(
         if bias is not None:
             reference += _cpu_fp32(bias)
     tier = "nvfp4" if storage_format == "NVFP4" else "packed_k"
-    return _compare(target(x, packed_weight, bias), reference, tier, gate, contract=x if strict_output else None)
+    contract = (x.device, x.dtype) if strict_output else None
+    return _compare(target(x, packed_weight, bias), reference, tier, gate, contract=contract)
 
 
 @torch.no_grad()
@@ -205,5 +207,5 @@ def verify_attention(
     tier = "int8_qk" if qk_mode == "int8_qk" else next(
         (name for name, dtype in ACTIVATION_DTYPES.items() if q.dtype == dtype), "fp32"
     )
-    return _compare(target(q, k, v, qk_mode=qk_mode, scale=scale), reference, tier, gate,
-                    contract=q if strict_output else None)
+    contract = (q.device, q.dtype) if strict_output else None
+    return _compare(target(q, k, v, qk_mode=qk_mode, scale=scale), reference, tier, gate, contract=contract)

@@ -40,6 +40,13 @@ class TestPackedLinear(unittest.TestCase):
             with self.subTest(check=check), self.assertRaisesRegex(ValueError, f"Output {check} mismatch"):
                 verify_packed_linear(lambda *args: wrong, x, None, weight, storage_format="Q4_K", strict_output=True)
 
+        def changes_input(tensor, *_):
+            tensor.data = tensor.float()
+            return tensor
+
+        with self.assertRaisesRegex(ValueError, "Output dtype mismatch"):
+            verify_packed_linear(changes_input, x, None, weight, storage_format="Q4_K", strict_output=True)
+
     def test_reference_honors_bias_leading_dimensions_and_packed_argument(self):
         x = torch.arange(12, dtype=torch.bfloat16).reshape(2, 2, 3)
         dense = torch.tensor([[2.0, -1.0, 0.0], [-2.0, 0.0, 1.0]])
