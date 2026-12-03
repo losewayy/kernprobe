@@ -35,7 +35,7 @@ def _make_sample_report(entries: list[dict]) -> dict:
         },
         "methodology": {
             "l2_flush": {"enabled": True, "buffer_bytes": 75497472, "device_l2_bytes": 37748736},
-            "interleaved_ab": {"enabled": True, "pattern": "ABBA"},
+            "interleaved_ab": {"enabled": True, "pattern": "ABBA", "warmup_iters": 5},
             "timer_backend": "cuda_event",
         },
         "benchmarks": [{"shape": [8, 8], "dtype": "fp16"} | entry for entry in entries],
